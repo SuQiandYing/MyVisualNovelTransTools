@@ -50,6 +50,80 @@ CONTAINER = {
     "confidence": "observed",
 }
 
+# v201 predates the four-section container. The analyzed host's command array
+# at 0x55B980, initialized at 0x42ED71..0x42F082, fixes these opcodes.
+# It must not be interpreted with the v300 YSCM table or token framing.
+LEGACY_PROFILES = {
+    201: {
+        "dialect_id": "ystb-v201",
+        "header_size": 32,
+        "header_fields": [
+            "magic", "version", "code_len", "arg_data_len", "arg_data_offset",
+            "reserved_1", "reserved_2", "reserved_3",
+        ],
+        "sections": [
+            ("code", "code_len", 1, "inline instruction and argument records"),
+            ("arg_data", "arg_data_len", 1, "argument payload pool"),
+        ],
+        "instruction_header_size": 6,
+        "argument_size": 16,
+        "argument_fields": ["ordinal", "value_type", "length", "offset"],
+        # The loader's allocation/copy loops use signed 32-bit section sizes.
+        "max_section_size": 0x7FFFFFFF,
+        "max_message_bytes": 0x1FFE,
+        "value_class_mask": 0xFF,
+        "cipher": {
+            "algorithm": "xor-byte-repeating",
+            "key_width": 1,
+            "key": 0x80,
+            "covers_sections": ["code", "arg_data"],
+            "evidence_refs": ["EV_V201_CIPHER"],
+        },
+        "command_names": (
+            "CG", "CGACT", "CGCOLOR", "CGEND", "CGINFO", "CGSET",
+            "CGSETEND", "CGSETINFO", "CLIPACT", "CLIPINFO", "DIALOG",
+            "ELSE", "END", "ERROR", "FILEINFO", "FILEEXEC", "FLT", "FPS",
+            "FUNCTION", "G_FLT", "G_INT", "G_STR", "G_VAR", "GO", "GOSUB",
+            "IF", "IFBLEND", "IFBREAK", "IFCONTINUE", "IFEND", "INT", "INPUT",
+            "LABEL", "LABELINFO", "LET", "LOAD", "LOOP", "LOOPBREAK",
+            "LOOPCONTINUE", "LOOPEND", "MACRO", "MATH", "MENU", "MENUEND",
+            "MENUINFO", "MENUSET", "MENUSETEND", "MOUSE", "MOVIE",
+            "MOVIEEND", "MOVIEINFO", "RETURN", "RETURNBREAK", "RETURNCODE",
+            "S_FLT", "S_INT", "S_STR", "S_VAR", "SAVE", "SOUND", "SOUNDEND",
+            "SOUNDINFO", "STR", "SYSTEM", "TASK", "TASKEND", "TASKINFO",
+            "TEXT", "TEXTINFO", "VAR", "VARACT", "VARINFO", "VWORD", "WAIT",
+            "WINDOW", "WINDOWEND", "WINDOWINFO", "WORD", "PRODUCT",
+        ),
+        "opaque_argument_slots": {"GO": [1]},
+        "raw_text_commands": ["WORD"],
+        "pool_value_classes": [1, 2, 3],
+        "literal_tag": b"M",
+        "literal_quotes": [b'"', b"'"],
+        "literal_trailing_bytes": b" ",
+        "choice_callees": ["es.Select"],
+        "choice_shape": "legacy-choice-option",
+        "message_part_separator": "",
+        "speaker_table": {
+            "file_name": "yst00017.ybn",
+            "sha256": "e5d667a051343dbe54f4c8ad1108304b4e87a1a9120dc4b3de731b5f15845533",
+            "original_pool_size": 9140,
+            "protected_sha256": "b13e6bf4d0206e572e2523b5850bc607d88ae85dcea428c0a28a516cbc1471f4",
+            "command": "LET",
+            "key_operand": b"H$01094 ( H@01313 ) ",
+            "display_operand": b"H$01095 ( H@01313 ) ",
+            "body_openers": ["「", "（", "『"],
+            "tag_source": "binding",
+            "row_tag": "name",
+            "split_row": True,
+            "entry_shape": "legacy-character-name",
+            "evidence_refs": ["EV_V201_SPEAKER"],
+        },
+        "evidence_refs": ["EV_V201_CONTAINER", "EV_V201_CODE", "EV_V201_ARGUMENTS", "EV_V201_REPACK"],
+        "confidence": "derived",
+        "text_import_supported": True,
+    },
+}
+
 # 4-byte instruction cell: opcode, argument count, then two bytes that are zero
 # in every sample of both corpora.
 INSTRUCTION_CELL = {
@@ -300,6 +374,22 @@ ENTRY_SHAPES = [
         "optional": True,
         "evidence_refs": ["EV_CHAR_NAME"],
     },
+    {
+        "id": "legacy-choice-option",
+        "match": {"anchor": "engine_call", "callee_group": "legacy_choice"},
+        "tag": "choice",
+        "tag_source": "anchor",
+        "optional": True,
+        "evidence_refs": ["EV_V201_CHOICE"],
+    },
+    {
+        "id": "legacy-character-name",
+        "match": {"anchor": "name_table_assignment"},
+        "tag": "name",
+        "tag_source": "structural",
+        "optional": True,
+        "evidence_refs": ["EV_V201_SPEAKER"],
+    },
 ]
 
 # --------------------------------------------------------------------------
@@ -413,6 +503,7 @@ DIALECT = {
     "dialect_id": "ystb-v300",
     "endianness": "little",
     "container": CONTAINER,
+    "legacy_profiles": LEGACY_PROFILES,
     "instruction_cell": INSTRUCTION_CELL,
     "argument_cell": ARGUMENT_CELL,
     "meta_classes": META_CLASSES,

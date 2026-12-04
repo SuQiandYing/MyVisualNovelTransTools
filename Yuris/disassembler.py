@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 import opcodelist as dialect_module
 
 DIALECT = dialect_module.DIALECT
-TOOL_VERSION = "2.0.0"
+TOOL_VERSION = "2.2.0"
 IR_VERSION = "2"
 
 WHITE_BULLET = "○"
@@ -53,10 +53,16 @@ class UnknownEntryShape(DisassemblyError):
 _HEADER = struct.Struct("<8I")
 _ARG_CELL = struct.Struct("<3I")
 _U32 = struct.Struct("<I")
+_LEGACY_INST_HEADER = struct.Struct("<BBI")
+_LEGACY_ARG_CELL = struct.Struct("<4I")
 
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def container_spec(header: dict) -> dict:
+    return DIALECT["legacy_profiles"].get(header["version"], DIALECT["container"])
 
 
 # --------------------------------------------------------------------------
@@ -64,9 +70,10 @@ def sha256_bytes(data: bytes) -> str:
 # --------------------------------------------------------------------------
 def _section_bounds(header: dict) -> list[tuple[str, int, int]]:
     """Return (name, start, length) for each section, in file order."""
-    pos = DIALECT["container"]["header_size"]
+    container = container_spec(header)
+    pos = container["header_size"]
     out = []
-    for name, length_field, _cell, _note in DIALECT["container"]["sections"]:
+    for name, length_field, _cell, _note in container["sections"]:
         length = header[length_field]
         out.append((name, pos, length))
         pos += length
@@ -79,11 +86,11 @@ def xor_sections(data: bytes, key: int) -> bytes:
     Uses one big-int XOR per section instead of a per-byte loop: 415 MB/s vs
     11 MB/s, with byte-identical output.
     """
-    cipher = DIALECT["cipher"]
-    width = cipher["key_width"]
     header = parse_header(data)
+    cipher = container_spec(header).get("cipher", DIALECT["cipher"])
+    width = cipher["key_width"]
     out = bytearray(data)
-    key_bytes = (key & 0xFFFFFFFF).to_bytes(width, "little")
+    key_bytes = (key & ((1 << (width * 8)) - 1)).to_bytes(width, "little")
     for name, start, length in _section_bounds(header):
         if name not in cipher["covers_sections"] or length <= 0:
             continue
@@ -104,6 +111,9 @@ def guess_key(data: bytes) -> int:
     """
     probe = DIALECT["cipher"]["key_probe"]
     header = parse_header(data)
+    legacy = DIALECT["legacy_profiles"].get(header["version"])
+    if legacy is not None:
+        return legacy["cipher"]["key"]
     cell = DIALECT["argument_cell"]
     field_off = next(f["offset"] for f in cell["fields"] if f["name"] == probe["field"])
     for name, start, length in _section_bounds(header):
@@ -125,23 +135,31 @@ def sections_fit(data: bytes) -> bool:
         header = parse_header(data)
     except DisassemblyError:
         return False
-    total = DIALECT["container"]["header_size"] + sum(
-        header[f] for _n, f, _c, _d in DIALECT["container"]["sections"]
+    container = container_spec(header)
+    total = container["header_size"] + sum(
+        header[f] for _n, f, _c, _d in container["sections"]
     )
-    return total == len(data)
+    offset = header.get("arg_data_offset")
+    return total == len(data) and (
+        offset is None or offset == container["header_size"] + header["code_len"]
+    )
 
 
 def _why_not_a_script(data: bytes) -> str:
     """Explain why sections_fit() said no, in terms a user can act on."""
-    container = DIALECT["container"]
     try:
         header = parse_header(data)
     except DisassemblyError as exc:
         # parse_header already names the version or the field it rejected.
         return str(exc)
+    container = container_spec(header)
     total = container["header_size"] + sum(
         header[f] for _n, f, _c, _d in container["sections"]
     )
+    if "arg_data_offset" in header:
+        expected = container["header_size"] + header["code_len"]
+        if header["arg_data_offset"] != expected:
+            return f"arg_data offset {header['arg_data_offset']} != header + code length ({expected})"
     return (
         f"section lengths add up to {total} but the file is {len(data)} bytes"
         if total != len(data) else
@@ -159,6 +177,13 @@ def is_plaintext(data: bytes) -> bool:
     if not sections_fit(data):
         return False
     header = parse_header(data)
+    legacy = DIALECT["legacy_profiles"].get(header["version"])
+    if legacy is not None:
+        try:
+            _read_legacy_code(data, header, legacy)
+        except DisassemblyError:
+            return False
+        return True
     count = header["count"]
     bounds = {name: (start, length) for name, start, length in _section_bounds(header)}
     inst_start, inst_len = bounds["inst_index"]
@@ -178,18 +203,23 @@ def parse_header(data: bytes) -> dict:
     container = DIALECT["container"]
     size = container["header_size"]
     if len(data) < size:
-        raise NotAScriptError(f"file too small for header: {len(data)} < {size}")
+        error = DisassemblyError if data[:4] == container["magic_bytes"] else NotAScriptError
+        raise error(f"file too small for header: {len(data)} < {size}")
     values = _HEADER.unpack_from(data, 0)
-    header = dict(zip(container["header_fields"], values))
     expected = int.from_bytes(container["magic_bytes"], "little")
-    if header["magic"] != expected:
+    if values[0] != expected:
         found = bytes(data[:4])
         label = DIALECT["non_script_magics"].get(found)
         if label:
             raise NotAScriptError(f"not a script: {found.decode('ascii', 'replace')} ({label})")
         raise NotAScriptError(f"unexpected magic {found!r}")
-    if header["version"] not in container["supported_versions"]:
-        raise NotAScriptError(f"unsupported version {header['version']}")
+    version = values[1]
+    legacy = DIALECT["legacy_profiles"].get(version)
+    if legacy is None and version not in container["supported_versions"]:
+        raise NotAScriptError(f"unsupported version {version}")
+    if legacy is not None:
+        container = legacy
+    header = dict(zip(container["header_fields"], values))
     return header
 
 
@@ -279,6 +309,9 @@ class Argument:
     # True when this cell carries a branch target in its length field instead of
     # addressing arg_data bytes (see the branch_target anchor).
     is_branch_target: bool = False
+    is_immediate: bool = False
+    value_flags: int = 0
+    site_offset: int = -1
 
     @property
     def meta_class(self) -> int:
@@ -290,7 +323,7 @@ class Argument:
 
     @property
     def owns_bytes(self) -> bool:
-        return self.length > 0 and not self.is_branch_target
+        return self.length > 0 and not self.is_branch_target and not self.is_immediate
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +335,7 @@ class Instruction:
     arg_start: int
     arg_end: int
     line: int
+    byte_offset: int = -1
 
 
 @dataclass(slots=True)
@@ -347,7 +381,11 @@ class Document:
     section_offsets: dict[str, tuple[int, int]]
     command_table: CommandTable
     roles: dict[str, int | None]
+    profile: dict | None = None
     shape_counts: collections.Counter = field(default_factory=collections.Counter)
+    name_bindings: list[dict] = field(default_factory=list)
+    name_table_source: dict | None = None
+    speaker_key_bytes: dict[str, bytes] = field(default_factory=dict)
 
     @property
     def source_sha256(self) -> str:
@@ -358,6 +396,84 @@ class Document:
 
     def args_of(self, instruction: Instruction) -> tuple[Argument, ...]:
         return self.arguments[instruction.arg_start:instruction.arg_end]
+
+
+def _read_legacy_code(plain: bytes, header: dict, profile: dict) -> tuple[
+    tuple[Instruction, ...], tuple[Argument, ...]
+]:
+    start = profile["header_size"]
+    end = start + header["code_len"]
+    head_size = profile["instruction_header_size"]
+    arg_size = profile["argument_size"]
+    names = profile["command_names"]
+    instructions: list[Instruction] = []
+    arguments: list[Argument] = []
+    position = start
+    while position < end:
+        if position + head_size > end:
+            raise DisassemblyError(f"v{header['version']}: truncated instruction at 0x{position:X}")
+        opcode, argc, line = _LEGACY_INST_HEADER.unpack_from(plain, position)
+        next_position = position + head_size + argc * arg_size
+        if opcode >= len(names) or next_position > end:
+            raise DisassemblyError(f"v{header['version']}: invalid instruction at 0x{position:X}")
+        name = names[opcode]
+        arg_start = len(arguments)
+        opaque_slots = profile["opaque_argument_slots"].get(name, ())
+        for slot in range(argc):
+            at = position + head_size + slot * arg_size
+            ordinal, value_type, length, offset = _LEGACY_ARG_CELL.unpack_from(plain, at)
+            value_class = value_type & profile["value_class_mask"]
+            immediate = slot in opaque_slots or (
+                value_class == _RAW_TEXT_CLASS and name not in profile["raw_text_commands"]
+            )
+            if not immediate:
+                if value_class not in profile["pool_value_classes"] and not (
+                    value_class == _RAW_TEXT_CLASS and name in profile["raw_text_commands"]
+                ):
+                    raise DisassemblyError(f"v{header['version']}: unknown value type {value_type} at 0x{at:X}")
+                if offset + length > header["arg_data_len"]:
+                    raise AddressSpaceGapError(f"v{header['version']}: argument at 0x{at:X} exceeds arg_data")
+            meta = (value_class << DIALECT["argument_cell"]["meta_class_shift"]) | ordinal
+            arguments.append(Argument(
+                len(arguments), meta, length, offset, is_immediate=immediate,
+                value_flags=value_type & ~profile["value_class_mask"],
+                site_offset=at + _U32.size * 2,
+            ))
+        instructions.append(Instruction(
+            len(instructions), opcode, name, 0, arg_start, len(arguments), line,
+            byte_offset=position,
+        ))
+        position = next_position
+    return tuple(instructions), tuple(arguments)
+
+
+def _parse_legacy(path: pathlib.Path, raw: bytes, header: dict, profile: dict) -> Document:
+    key = profile["cipher"]["key"]
+    decoded = xor_sections(raw, key)
+    candidates = []
+    for encrypted, plain in ((False, raw), (True, decoded)):
+        try:
+            instructions, arguments = _read_legacy_code(plain, header, profile)
+        except DisassemblyError:
+            continue
+        candidates.append((encrypted, plain, instructions, arguments))
+    if not candidates:
+        raise DisassemblyError(f"v{header['version']}: neither plaintext nor XOR payload has a valid instruction stream")
+    if len(candidates) != 1:
+        raise DisassemblyError(f"v{header['version']}: ambiguous plaintext/XOR instruction stream")
+    encrypted, plain, instructions, arguments = candidates[0]
+    table = CommandTable(tuple(
+        Command(opcode, name, ()) for opcode, name in enumerate(profile["command_names"])
+    ), f"embedded-{profile['dialect_id']}")
+    bounds = {name: (start, length) for name, start, length in _section_bounds(header)}
+    data_start, data_len = bounds["arg_data"]
+    return Document(
+        path=path, name=path.name, raw=raw, plain=plain, encrypted=encrypted,
+        key=key, header=header, instructions=instructions, arguments=arguments,
+        arg_data=plain[data_start:data_start + data_len],
+        lines=tuple(i.line for i in instructions), section_offsets=bounds,
+        command_table=table, roles=table.resolve_roles(), profile=profile,
+    )
 
 
 def parse(path: pathlib.Path, data: bytes | None = None,
@@ -381,7 +497,14 @@ def parse(path: pathlib.Path, data: bytes | None = None,
         # Report the real reason.  sections_fit() folds several distinct failures
         # into one boolean, and "lengths do not add up" is actively misleading for
         # a file whose lengths are fine but whose version is not supported.
-        raise NotAScriptError(_why_not_a_script(raw))
+        reason = _why_not_a_script(raw)
+        parse_header(raw)
+        raise DisassemblyError(reason)
+
+    header = parse_header(raw)
+    legacy = DIALECT["legacy_profiles"].get(header["version"])
+    if legacy is not None:
+        return _parse_legacy(path, raw, header, legacy)
 
     encrypted = not is_plaintext(raw)
     used_key = 0
@@ -561,8 +684,18 @@ def strip_literal_quotes(payload: bytes) -> tuple[bytes, bytes]:
     return b"", payload
 
 
-def string_token(blob: bytes) -> Token | None:
+def string_token(blob: bytes, profile: dict | None = None) -> Token | None:
     """Return the single string token of a literal argument, if that is all it is."""
+    if profile is not None:
+        if len(blob) < 3 or blob[:1] != profile["literal_tag"]:
+            return None
+        quote = blob[1:2]
+        if quote not in profile["literal_quotes"]:
+            return None
+        end = blob.find(quote, 2)
+        if end < 0 or blob[end + 1:].strip(profile["literal_trailing_bytes"]):
+            return None
+        return Token(profile["literal_tag"], blob[1:end + 1], 0)
     tokens = split_tokens(blob)
     if tokens is None or len(tokens) != 1:
         return None
@@ -783,7 +916,7 @@ def callee_name(document: Document, instruction: Instruction) -> str | None:
     argument = args[slot]
     if argument.meta_class != _META_CLASS_IDS[anchor["callee_meta_class"]]:
         return None
-    token = string_token(document.blob(argument))
+    token = string_token(document.blob(argument), document.profile)
     if token is None:
         return None
     _quote, inner = strip_literal_quotes(token.payload)
@@ -862,6 +995,73 @@ def encoding_candidates(source_encoding: str | None = None) -> tuple[str, ...]:
     return tuple(candidates)
 
 
+def legacy_name_table_fingerprint(table: Document) -> str | None:
+    """Bind a derived name table to its protected original code and pool bytes."""
+    spec = table.profile["speaker_table"]
+    original_size = spec["original_pool_size"]
+    if len(table.arg_data) < original_size:
+        return None
+    data_start, _ = table.section_offsets["arg_data"]
+    protected = bytearray(table.plain[:data_start + original_size])
+    length_site = table.profile["header_fields"].index("arg_data_len") * _U32.size
+    _U32.pack_into(protected, length_site, 0)
+    for instruction in table.instructions:
+        args = table.args_of(instruction)
+        if (instruction.name == spec["command"] and len(args) == 2
+                and table.blob(args[0]) == spec["display_operand"]):
+            at = args[1].site_offset
+            protected[at:at + _U32.size * 2] = bytes(_U32.size * 2)
+    return sha256_bytes(protected)
+
+
+def _legacy_speaker_keys(document: Document, encodings: tuple[str, ...]) -> tuple[str, ...]:
+    spec = document.profile.get("speaker_table") if document.profile else None
+    if spec is None:
+        return ()
+    path = document.path.parent / spec["file_name"]
+    if not path.is_file():
+        raise DisassemblyError(f"v{document.header['version']}: name table {path} not found")
+    raw = path.read_bytes()
+    try:
+        table = document if path == document.path else parse(path, data=raw)
+    except DisassemblyError as exc:
+        raise DisassemblyError(f"v{document.header['version']}: unsupported name table {path}: {exc}") from exc
+    digest = table.source_sha256
+    if (table.profile is None or (digest != spec["sha256"]
+            and legacy_name_table_fingerprint(table) != spec["protected_sha256"])):
+        raise DisassemblyError(f"v{document.header['version']}: unsupported name table {path}")
+    keys = []
+    document.speaker_key_bytes.clear()
+    for instruction in table.instructions:
+        args = table.args_of(instruction)
+        if instruction.name != spec["command"] or len(args) != 2:
+            continue
+        if table.blob(args[0]) != spec["key_operand"]:
+            continue
+        decoded = _literal_display(table, args[1], encodings)
+        if decoded is None or decoded[1] is None:
+            raise DisassemblyError(f"invalid speaker key in {path} at instruction {instruction.index}")
+        keys.append(decoded[0])
+        token = string_token(table.blob(args[1]), table.profile)
+        _quote, raw_key = strip_literal_quotes(token.payload)
+        document.speaker_key_bytes[decoded[0]] = raw_key
+    if not keys:
+        raise DisassemblyError(f"no speaker keys in {path}")
+    document.name_table_source = {"file": spec["file_name"], "sha256": digest, "keys": len(keys)}
+    return tuple(dict.fromkeys(keys))
+
+
+def _legacy_speaker_of(text: str, keys: tuple[str, ...], spec: dict) -> tuple[str | None, str]:
+    candidates = [key for key in keys if any(text.startswith(key + opener)
+                                           for opener in spec["body_openers"])]
+    if len(candidates) > 1:
+        raise DisassemblyError(f"ambiguous speaker prefix: {candidates!r}")
+    if not candidates:
+        return None, text
+    name = candidates[0]
+    return name, text[len(name):]
+
+
 def extract_text_entries(document: Document,
                          source_encoding: str | None = None) -> list[TextEntry]:
     """Discover translatable text through proven anchors only.
@@ -874,6 +1074,10 @@ def extract_text_entries(document: Document,
     No byte scanning, no regex over the source, no appearance-based discovery.
     """
     encodings = encoding_candidates(source_encoding)
+    document.shape_counts.clear()
+    document.name_bindings.clear()
+    speaker_keys = _legacy_speaker_keys(document, encodings)
+    speaker_rule = document.profile.get("speaker_table") if document.profile else _SPEAKER_RULE
     message_op = document.roles["message"]
     break_op = document.roles["line_break"]
     end_op = document.roles["message_end"]
@@ -903,7 +1107,8 @@ def extract_text_entries(document: Document,
             used.append(codec or "")
             if codec is None:
                 undecodable = True
-        joined = _PART_JOIN.join(parts)
+        separator = document.profile["message_part_separator"] if document.profile else _PART_JOIN
+        joined = separator.join(parts)
         tag = _SHAPES[shape_id]["tag"]
         source = _SHAPES[shape_id]["tag_source"]
         policy = "frozen" if undecodable else _policy_for(tag, source, None)
@@ -915,23 +1120,35 @@ def extract_text_entries(document: Document,
         # A bracketed speaker name becomes its own editable row.  Both rows point
         # at the same stored string and are rejoined on repack, so the name can be
         # translated without touching the dialogue around it.
-        speaker, body = _speaker_of(joined)
+        if document.profile:
+            speaker, body = (_legacy_speaker_of(joined, speaker_keys, speaker_rule)
+                             if speaker_rule else (None, joined))
+        else:
+            speaker, body = _speaker_of(joined)
         split_name = (
             speaker is not None
             # A name with no dialogue after it stays one row: splitting would
             # leave an empty body row, which import rightly rejects as deleted
             # content.  Measured: 4 such messages per corpus.
             and bool(body)
-            and _SPEAKER_RULE is not None
-            and _SPEAKER_RULE.get("split_row")
+            and speaker_rule is not None
+            and speaker_rule.get("split_row")
             and policy != "frozen"
         )
         if split_name:
-            name_tag = _SPEAKER_RULE.get("row_tag", "name")
+            name_tag = speaker_rule.get("row_tag", "name")
+            document.name_bindings.append({
+                "binding_id": f"speaker@{start_instruction}",
+                "name_entry_idx": idx, "msg_entry_idx": idx + 1,
+                "name_kind": "embedded-prefix",
+                "method": "name-table-prefix" if document.profile else "bracket-prefix",
+                "confidence": "derived" if document.profile else "inferred",
+                "evidence_refs": speaker_rule["evidence_refs"],
+            })
             entries.append(
                 TextEntry(
-                    idx=idx, tag=name_tag, tag_source=_SPEAKER_RULE["tag_source"],
-                    translate_policy=_policy_for(name_tag, _SPEAKER_RULE["tag_source"], None),
+                    idx=idx, tag=name_tag, tag_source=speaker_rule["tag_source"],
+                    translate_policy=_policy_for(name_tag, speaker_rule["tag_source"], None),
                     shape_id=shape_id, instruction_index=start_instruction,
                     arg_indexes=arg_indexes, offsets=offsets, lengths=lengths,
                     source=speaker, encodings=codecs_used, speaker=None,
@@ -967,7 +1184,7 @@ def extract_text_entries(document: Document,
         if opcode == message_op:
             texts = [
                 a for a in document.args_of(instruction)
-                if a.meta_class == _RAW_TEXT_CLASS and a.length > 0
+                if a.meta_class == _RAW_TEXT_CLASS and a.owns_bytes
             ]
             if texts:
                 if start_instruction < 0 or not pending:
@@ -983,8 +1200,31 @@ def extract_text_entries(document: Document,
             # Any other instruction closes an open message run.
             flush()
             start_instruction = -1
+            if (document.profile and speaker_rule
+                    and document.name == speaker_rule["file_name"]
+                    and instruction.name == speaker_rule["command"]):
+                args = document.args_of(instruction)
+                if len(args) == 2 and document.blob(args[0]) == speaker_rule["display_operand"]:
+                    decoded = _literal_display(document, args[1], encodings)
+                    if decoded is None or decoded[1] is None:
+                        raise DisassemblyError(f"invalid display name at instruction {instruction.index}")
+                    argument = args[1]
+                    shape = _SHAPES[speaker_rule["entry_shape"]]
+                    entries.append(TextEntry(
+                        idx=idx, tag=shape["tag"], tag_source=shape["tag_source"],
+                        translate_policy=_policy_for(shape["tag"], shape["tag_source"], None),
+                        shape_id=shape["id"], instruction_index=instruction.index,
+                        arg_indexes=(argument.index,), offsets=(argument.offset,), lengths=(argument.length,),
+                        source=decoded[0], encodings=(decoded[1],),
+                    ))
+                    document.shape_counts[shape["id"]] += 1
+                    idx += 1
             if opcode == call_op:
-                group = _CALLEE_TO_GROUP.get(callee_name(document, instruction) or "")
+                callee = callee_name(document, instruction) or ""
+                group = _CALLEE_TO_GROUP.get(callee)
+                if document.profile is not None:
+                    group = ({"id": "legacy_choice", "role": "choice"}
+                             if callee in document.profile["choice_callees"] else None)
                 if group is not None:
                     idx = _emit_call_entries(
                         document, instruction, group, entries, idx, encodings
@@ -1004,7 +1244,7 @@ def _literal_display(document: Document, argument: Argument,
     """Decode one literal argument as display text, or None if it is not a string."""
     if argument.meta_class != _LITERAL_CLASS:
         return None
-    token = string_token(document.blob(argument))
+    token = string_token(document.blob(argument), document.profile)
     if token is None:
         return None
     _quote, inner = strip_literal_quotes(token.payload)
@@ -1095,6 +1335,8 @@ def coverage_certificate(document: Document) -> dict:
     """Every source byte gets exactly one owner; sha256 recomputable per span."""
     intervals: list[dict] = []
     plain = document.plain
+    legacy = document.profile
+    container = container_spec(document.header)
 
     def add(kind: str, start: int, end: int, tier: str, status: str,
             owner: str, evidence: list[str]) -> None:
@@ -1106,21 +1348,40 @@ def coverage_certificate(document: Document) -> dict:
             "end": end,
             "status": status,
             "kind": kind,
-            "raw_sha256": sha256_bytes(plain[start:end]),
+            "raw_sha256": sha256_bytes((document.raw if legacy else plain)[start:end]),
             "owner": owner,
             "decode_tier": tier,
             "tier_evidence_refs": evidence,
             "rewrite_policy": "derive" if status == "decoded" else "preserve",
         })
+        if legacy and tier != "T0":
+            item = intervals[-1]
+            item.update(boundary_model="structured", boundary_evidence_refs=evidence)
+            if kind == "header":
+                item["structured_fields"] = legacy["header_fields"]
+            elif kind == "code":
+                item.update(
+                    boundary_model="instruction",
+                    structured_fields=["opcode", "argc", "source_line", "arguments"],
+                    length_algorithm="instruction_header_size + argc * argument_size",
+                    operand_schema=legacy["argument_fields"],
+                )
+            else:
+                item["structured_fields"] = ["referenced_offset", "referenced_length", "value_class"]
 
-    add("header", 0, DIALECT["container"]["header_size"], "T3", "decoded",
-        "container", DIALECT["container"]["evidence_refs"])
-    inst_start, inst_len = document.section_offsets["inst_index"]
-    add("inst_index", inst_start, inst_start + inst_len, "T3", "decoded",
-        "instruction-stream", DIALECT["instruction_cell"]["evidence_refs"])
-    arg_start, arg_len = document.section_offsets["arg_index"]
-    add("arg_index", arg_start, arg_start + arg_len, "T3", "decoded",
-        "argument-index", DIALECT["argument_cell"]["evidence_refs"])
+    add("header", 0, container["header_size"], "T2" if legacy else "T3", "decoded",
+        "container", container["evidence_refs"])
+    if legacy:
+        code_start, code_len = document.section_offsets["code"]
+        add("code", code_start, code_start + code_len, "T3", "decoded",
+            "instruction-stream", legacy["evidence_refs"])
+    else:
+        inst_start, inst_len = document.section_offsets["inst_index"]
+        add("inst_index", inst_start, inst_start + inst_len, "T3", "decoded",
+            "instruction-stream", DIALECT["instruction_cell"]["evidence_refs"])
+        arg_start, arg_len = document.section_offsets["arg_index"]
+        add("arg_index", arg_start, arg_start + arg_len, "T3", "decoded",
+            "argument-index", DIALECT["argument_cell"]["evidence_refs"])
 
     data_start, data_len = document.section_offsets["arg_data"]
     cursor = 0
@@ -1129,21 +1390,25 @@ def coverage_certificate(document: Document) -> dict:
             # Bytes no argument points at: preserved verbatim, never invented.
             # Their internal structure is unproven, so they stay opaque.
             add("arg_data_unreferenced", data_start + cursor, data_start + start,
-                "T1", "opaque-preserved", "arg_data", DIALECT["argument_cell"]["evidence_refs"])
+                "T0" if legacy else "T1", "opaque-preserved", "arg_data",
+                container["evidence_refs"] if legacy else DIALECT["argument_cell"]["evidence_refs"])
         # Referenced payload bytes: the argument index is the complete pointer
         # table into this section, so every element's start and length is known
         # explicitly rather than inferred, and the whole section can be rebuilt
         # from scratch at different sizes.  That is what full-layout requires.
-        add("arg_data", data_start + start, data_start + end, "T3", "decoded",
-            "arg_data", DIALECT["arg_token"]["evidence_refs"] + DIALECT["argument_cell"]["evidence_refs"])
+        add("arg_data", data_start + start, data_start + end, "T2" if legacy else "T3", "decoded",
+            "arg_data", legacy["evidence_refs"] if legacy else
+            DIALECT["arg_token"]["evidence_refs"] + DIALECT["argument_cell"]["evidence_refs"])
         cursor = max(cursor, end)
     if cursor < data_len:
         add("arg_data_unreferenced", data_start + cursor, data_start + data_len,
-            "T1", "opaque-preserved", "arg_data", DIALECT["argument_cell"]["evidence_refs"])
+            "T0" if legacy else "T1", "opaque-preserved", "arg_data",
+            container["evidence_refs"] if legacy else DIALECT["argument_cell"]["evidence_refs"])
 
-    line_start, line_len = document.section_offsets["line_index"]
-    add("line_index", line_start, line_start + line_len, "T3", "decoded",
-        "line-numbers", DIALECT["container"]["evidence_refs"])
+    if not legacy:
+        line_start, line_len = document.section_offsets["line_index"]
+        add("line_index", line_start, line_start + line_len, "T3", "decoded",
+            "line-numbers", DIALECT["container"]["evidence_refs"])
 
     intervals.sort(key=lambda item: item["start"])
     size = len(plain)
@@ -1166,10 +1431,11 @@ def coverage_certificate(document: Document) -> dict:
     tiers = [item["decode_tier"] for item in intervals]
     min_tier = min(tiers, key=lambda t: int(t[1:])) if tiers else "T0"
 
-    status_counts = collections.Counter(item["status"] for item in intervals)
-    # Capabilities are derived from the lowest tier actually proven, never
-    # asserted: claiming an ability the evidence does not support is exactly the
-    # overclaim the certificate exists to prevent.
+    status_counts = collections.Counter()
+    for item in intervals:
+        status_counts[item["status"]] += item["end"] - item["start"] if legacy else 1
+    # The modern layout uses a tier table. Legacy append rewrites instead prove
+    # their affected regions explicitly; opaque original bytes stay untouched.
     capabilities_by_tier = {
         "T0": [],
         "T1": ["roundtrip"],
@@ -1177,8 +1443,8 @@ def coverage_certificate(document: Document) -> dict:
         "T3": ["roundtrip", "in_place", "pointer-rewrite", "full-layout"],
         "T4": ["roundtrip", "in_place", "pointer-rewrite", "full-layout", "control-flow"],
     }
-    return {
-        "schema_version": "1.1.0",
+    certificate = {
+        "schema_version": "1.2.0" if legacy else "1.1.0",
         "layer_id": "L000",
         "source": document.name,
         "source_sha256": document.source_sha256,
@@ -1189,14 +1455,18 @@ def coverage_certificate(document: Document) -> dict:
         "overlaps": overlaps,
         "status_counts": dict(status_counts),
         "byte_coverage": (covered - sum(o["end"] - o["start"] for o in overlaps)) / size if size else 0.0,
-        "structural_coverage": 1.0 if not gaps and not overlaps else 0.0,
+        "structural_coverage": ((size - tier_coverage.get("T0", 0)) / size if size else 0.0)
+                               if legacy else (1.0 if not gaps and not overlaps else 0.0),
         "tier_coverage": {t: tier_coverage.get(t, 0) for t in ("T0", "T1", "T2", "T3", "T4")},
         "min_tier": min_tier,
-        "declared_capabilities": capabilities_by_tier[min_tier],
+        "declared_capabilities": (["roundtrip", "pointer-rewrite"] if legacy["text_import_supported"]
+                                  else ["roundtrip"]) if legacy else capabilities_by_tier[min_tier],
+        "text_import_supported": legacy["text_import_supported"] if legacy else True,
         "tier_blocked": [],
-        "instruction_coverage": 1.0 if min_tier in ("T3", "T4") else "not_applicable",
+        "instruction_coverage": (tier_coverage["T3"] / size if size else 0.0)
+                                if legacy else (1.0 if min_tier in ("T3", "T4") else "not_applicable"),
         "transform_edges": ([{
-            "algorithm": DIALECT["cipher"]["algorithm"],
+            "algorithm": (legacy["cipher"] if legacy else DIALECT["cipher"])["algorithm"],
             "key": f"0x{document.key:08X}",
             "input_hash": document.source_sha256,
             "output_hash": sha256_bytes(document.plain),
@@ -1205,10 +1475,25 @@ def coverage_certificate(document: Document) -> dict:
         "toolchain": {
             "tool_version": TOOL_VERSION,
             "ir_version": IR_VERSION,
-            "dialect_id": DIALECT["dialect_id"],
+            "dialect_id": legacy["dialect_id"] if legacy else DIALECT["dialect_id"],
             "schema_version": DIALECT["schema_version"],
         },
     }
+    if legacy:
+        certificate.update(
+            hash_layer="source",
+            plain_sha256=sha256_bytes(plain),
+            evidence={ref: {"kind": "derived", "source": f"vm_analysis.md#{ref}"}
+                      for ref in legacy["evidence_refs"]},
+            capability_scopes={"roundtrip": {"scope_region_ids": [i["id"] for i in intervals]}},
+        )
+        if legacy["text_import_supported"]:
+            certificate["capability_scopes"]["pointer-rewrite"] = {
+                "scope_region_ids": [i["id"] for i in intervals if i["decode_tier"] != "T0"],
+                "operation_kind": "data", "storage_policy": "append-only",
+                "evidence_refs": legacy["evidence_refs"],
+            }
+    return certificate
 
 
 # --------------------------------------------------------------------------
@@ -1228,8 +1513,9 @@ def render_texts(document: Document, entries: list[TextEntry] | None = None,
     encodings = DIALECT["encodings"]
     target = target_encoding or encodings["target"]
     source = source_encoding or encodings["source"]
+    source_id = f" src_id={document.name}" if document.profile else ""
     out: list[str] = [
-        f"# TEXT/2 ir={IR_VERSION} tool={TOOL_VERSION} src_sha256={document.source_sha256}",
+        f"# TEXT/2 ir={IR_VERSION} tool={TOOL_VERSION} src_sha256={document.source_sha256}{source_id}",
         f"# encoding source={source} target={target} file={encodings['text_file']}",
         "# scope kind=all range=ALL part=1/1",
         "# tags " + " ".join(sorted(
@@ -1279,9 +1565,10 @@ def render_asm(document: Document, source_encoding: str | None = None) -> str:
     No raw hex dumps and no byte sequences in comments.
     """
     encodings = encoding_candidates(source_encoding)
+    dialect = document.profile or DIALECT
     out: list[str] = [
         f'.encoding "{encodings[0]}"',
-        f'.dialect  "{DIALECT["dialect_id"]}" version "{DIALECT["schema_version"]}"',
+        f'.dialect  "{dialect["dialect_id"]}" version "{DIALECT["schema_version"]}"',
         f'.tier     "T3"',
         f'.source   "{document.name}" sha256 {document.source_sha256}',
         f'.commands "{pathlib.Path(document.command_table.source).name}" count {len(document.command_table.commands)}',
@@ -1297,6 +1584,9 @@ def render_asm(document: Document, source_encoding: str | None = None) -> str:
                 f"class={DIALECT['meta_classes'][argument.meta_class]['id'] if argument.meta_class in DIALECT['meta_classes'] else argument.meta_class} "
                 f"ordinal={argument.slot}"
             )
+            if argument.is_immediate:
+                out.append(head + f" immediate=({argument.length},{argument.offset}) readonly")
+                continue
             if argument.is_branch_target:
                 out.append(head + f" -> loc_{argument.length:08d}")
                 continue
@@ -1308,6 +1598,13 @@ def render_asm(document: Document, source_encoding: str | None = None) -> str:
             if argument.meta_class == _RAW_TEXT_CLASS:
                 display, _codec = render_display(blob, encodings)
                 out.append(f"        .string {display}")
+                continue
+            if document.profile is not None:
+                token = string_token(blob, document.profile)
+                if token is None:
+                    out.append("        .expression   ; preserved, not a single literal")
+                else:
+                    out.append("        " + _render_token(token, encodings))
                 continue
             tokens = split_tokens(blob)
             if tokens is None:
@@ -1371,6 +1668,14 @@ class FileResult:
     roundtrip_identical: bool = False
     skipped: str = ""
     error: str = ""
+    version: int = 0
+    instruction_count: int = 0
+    message_argument_count: int = 0
+    tag_sources: dict = field(default_factory=dict)
+    byte_size: int = 0
+    source_sha256: str = ""
+    dialect_id: str = ""
+    text_import_supported: bool = True
 
 
 def _self_check(document: Document) -> bool:
@@ -1386,17 +1691,26 @@ def process_one(source: pathlib.Path, root: pathlib.Path, out_dir: pathlib.Path,
                 want_texts: bool, want_asm: bool, want_certificate: bool,
                 target_encoding: str | None, source_encoding: str | None = None,
                 command_table: CommandTable | None = None) -> FileResult:
+    name = mirror_path(source, root, pathlib.Path(), "").as_posix()
     try:
         document = parse(source, command_table=command_table)
+        entries = extract_text_entries(document, source_encoding)
+        certificate = coverage_certificate(document)
+        identical = _self_check(document)
+        if not identical:
+            raise DisassemblyError("zero-edit roundtrip changed the script")
+        if certificate["byte_coverage"] != 1.0 or certificate["gaps"] or certificate["overlaps"]:
+            raise DisassemblyError("source byte coverage is incomplete")
     except NotAScriptError as exc:
-        return FileResult(source.name, ok=True, skipped=str(exc))
+        return FileResult(name, ok=True, skipped=str(exc))
     except DisassemblyError as exc:
-        return FileResult(source.name, ok=False, error=str(exc))
+        return FileResult(name, ok=False, error=str(exc))
 
-    entries = extract_text_entries(document, source_encoding)
-    certificate = coverage_certificate(document)
-    identical = _self_check(document)
-
+    certificate["tag_source_counts"] = dict(collections.Counter(e.tag_source for e in entries))
+    certificate["name_binding_count"] = len(document.name_bindings)
+    if document.name_table_source:
+        certificate["name_table_source"] = document.name_table_source
+    certificate["roundtrip"] = {"identical": identical, "source_sha256": document.source_sha256}
     if want_texts:
         target = mirror_path(source, root, out_dir / "texts", ".txt")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1419,7 +1733,7 @@ def process_one(source: pathlib.Path, root: pathlib.Path, out_dir: pathlib.Path,
         for codec in entry.encodings:
             codecs[codec or "undecodable"] += 1
     return FileResult(
-        name=source.name,
+        name=name,
         ok=True,
         entry_count=len(entries),
         tags=dict(collections.Counter(e.tag for e in entries)),
@@ -1427,6 +1741,17 @@ def process_one(source: pathlib.Path, root: pathlib.Path, out_dir: pathlib.Path,
         encodings=dict(codecs),
         byte_coverage=certificate["byte_coverage"],
         roundtrip_identical=identical,
+        version=document.header["version"],
+        instruction_count=len(document.instructions),
+        message_argument_count=sum(
+            1 for i in document.instructions if i.opcode == document.roles["message"]
+            for a in document.args_of(i) if a.owns_bytes and a.meta_class == _RAW_TEXT_CLASS
+        ),
+        tag_sources=dict(collections.Counter(e.tag_source for e in entries)),
+        byte_size=len(document.raw),
+        source_sha256=document.source_sha256,
+        dialect_id=(document.profile or DIALECT)["dialect_id"],
+        text_import_supported=certificate["text_import_supported"],
     )
 
 
@@ -1476,6 +1801,8 @@ def export(root: pathlib.Path, out_dir: pathlib.Path | None = None, *,
     tags: collections.Counter = collections.Counter()
     shapes: collections.Counter = collections.Counter()
     codecs: collections.Counter = collections.Counter()
+    versions: collections.Counter = collections.Counter()
+    tag_sources: collections.Counter = collections.Counter()
     entry_total = 0
     processed = 0
     failures: list[dict] = []
@@ -1494,13 +1821,17 @@ def export(root: pathlib.Path, out_dir: pathlib.Path | None = None, *,
         tags.update(result.tags)
         shapes.update(result.shapes)
         codecs.update(result.encodings)
+        versions[result.version] += 1
+        tag_sources.update(result.tag_sources)
         min_coverage = min(min_coverage, result.byte_coverage)
         if not result.roundtrip_identical:
             roundtrip_failures.append(result.name)
 
+    dialect_ids = sorted({r.dialect_id for r in results if r.ok and not r.skipped})
     summary = {
         "tool_version": TOOL_VERSION,
-        "dialect_id": DIALECT["dialect_id"],
+        "dialect_id": dialect_ids[0] if len(dialect_ids) == 1 else "mixed",
+        "dialect_ids": dialect_ids,
         "input": str(root),
         "output": str(out_dir),
         "file_count": len(sources),
@@ -1509,9 +1840,25 @@ def export(root: pathlib.Path, out_dir: pathlib.Path | None = None, *,
         "tags": dict(tags),
         "shapes": dict(shapes),
         "encodings": dict(codecs),
+        "versions": dict(versions),
+        "tag_source_counts": dict(tag_sources),
+        "instruction_count": sum(r.instruction_count for r in results if r.ok and not r.skipped),
+        "message_argument_count": sum(r.message_argument_count for r in results if r.ok and not r.skipped),
+        "files": [{
+            "sample": r.name, "byte_size": r.byte_size, "sha256": r.source_sha256,
+            "version": r.version, "entries": r.entry_count, "tags": r.tags,
+            "instructions": r.instruction_count, "message_arguments": r.message_argument_count,
+            "byte_coverage": r.byte_coverage, "roundtrip_identical": r.roundtrip_identical,
+            "text_import_supported": r.text_import_supported,
+            **({"allow_empty": {"reason": "No WORD text or declared choice literal in this script",
+                               "evidence_refs": ["vm_analysis.md"]}} if not r.entry_count else {}),
+        } for r in results if r.ok and not r.skipped],
         "min_byte_coverage": min_coverage if processed else 0.0,
         "roundtrip_identical": not roundtrip_failures and processed > 0,
         "roundtrip_failures": roundtrip_failures,
+        "text_import_supported": processed > 0 and all(
+            r.text_import_supported for r in results if r.ok and not r.skipped
+        ),
         "skipped": skipped,
         "failures": failures,
         "artifacts": {"texts": texts, "asm": asm, "certificates": certificates},
@@ -1567,6 +1914,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {tag}={count}")
     print(f"byte_coverage={summary['min_byte_coverage']:.6f}")
     print(f"roundtrip_identical={summary['roundtrip_identical']}")
+    print(f"text_import_supported={summary['text_import_supported']}")
     if summary["skipped"]:
         print(f"skipped={len(summary['skipped'])}")
     if summary["failures"]:

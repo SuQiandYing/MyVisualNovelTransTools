@@ -116,7 +116,7 @@ def _decode_dropped_path(raw) -> str:
 class App:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        root.title("Yu-Ris 脚本翻译工具")
+        root.title("Yu-Ris 文本与归档工具")
         root.minsize(760, 620)
 
         self.input_var = tk.StringVar()
@@ -774,12 +774,16 @@ class App:
         ]
         lines += [f"跳过      {i['file']}：{i['reason']}" for i in summary["skipped"]]
         lines += [f"失败      {i['file']}：{i['error']}" for i in summary["failures"]]
+        if not summary.get("text_import_supported", True):
+            lines.append("支持范围  本批存在只支持提取和零编辑校验的脚本，详情见报告")
         self._detail("\n".join(lines))
 
         if not summary["roundtrip_identical"]:
             self.status.set("这个游戏暂不支持回封：自检未通过，详情见下方")
         elif summary["failures"]:
             self.status.set(f"有 {len(summary['failures'])} 个文件失败，详情见下方")
+        elif not summary.get("text_import_supported", True):
+            self.status.set(f"已导出 {summary['entry_count']} 条；部分格式尚不支持译文回封")
         else:
             self.status.set(f"已导出 {summary['entry_count']} 条到 {summary['output']}")
 

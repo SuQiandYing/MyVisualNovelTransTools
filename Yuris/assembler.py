@@ -5,8 +5,9 @@ rendered in memory, then diffed against the user's file.  That means there is no
 ASM parser to write, edits carry their own provenance, and a conflict between the
 two surfaces is a set intersection rather than a priority rule.
 
-Repack is full-layout: ``arg_data`` is rebuilt from scratch and every argument
-offset is refilled by site.  Values are never matched by content.
+The modern container rebuilds ``arg_data`` in order. The legacy container keeps
+the original pool and appends replacement payloads, redirecting only edited
+sites. Values are never matched by content.
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ import disassembler as dis
 DIALECT = dialect_module.DIALECT
 _HEADER = struct.Struct("<8I")
 _ARG_CELL = struct.Struct("<3I")
+_LENGTH_OFFSET = struct.Struct("<2I")
 
 
 class RepackError(Exception):
@@ -49,6 +51,42 @@ class ConflictError(RepackError):
 # --------------------------------------------------------------------------
 # Serialization (layout solver)
 # --------------------------------------------------------------------------
+def _legacy_rewrite_plan(document: dis.Document, replacements: dict[int, bytes]) -> tuple:
+    """Plan private copies without moving any existing code or pool address."""
+    cursor = len(document.arg_data)
+    limit = document.profile["max_section_size"]
+    sites = []
+    for index, payload in sorted(replacements.items()):
+        if not 0 <= index < len(document.arguments):
+            raise RepackError(f"unknown argument {index}")
+        argument = document.arguments[index]
+        if not argument.owns_bytes:
+            raise ImportError_("UNEDITABLE_ARGUMENT", f"argument {index} carries no editable bytes")
+        if cursor + len(payload) > limit:
+            raise ImportError_("LENGTH_OVERFLOW", f"argument {index}: pool exceeds {limit} bytes")
+        if not payload and argument.meta_class != dis._RAW_TEXT_CLASS:
+            raise ImportError_("UNEDITABLE_ARGUMENT", f"argument {index}: a literal cannot lose its frame")
+        sites.append((argument, payload, cursor))
+        cursor += len(payload)
+    return tuple(sites)
+
+
+def _serialize_legacy(document: dis.Document, replacements: dict[int, bytes],
+                      encrypt: bool | None) -> bytes:
+    sites = _legacy_rewrite_plan(document, replacements)
+    profile = document.profile
+    code_start, code_len = document.section_offsets["code"]
+    code = bytearray(document.plain[code_start:code_start + code_len])
+    pool = bytearray(document.arg_data)
+    for argument, payload, offset in sites:
+        _LENGTH_OFFSET.pack_into(code, argument.site_offset - code_start, len(payload), offset)
+        pool += payload
+    header = dict(document.header, arg_data_len=len(pool))
+    output = _HEADER.pack(*(header[name] for name in profile["header_fields"])) + code + pool
+    should_encrypt = document.encrypted if encrypt is None else encrypt
+    return dis.xor_sections(bytes(output), document.key) if should_encrypt else bytes(output)
+
+
 def _blocks_covering_all(blocks: list[tuple[int, int]], size: int) -> list[tuple[int, int]]:
     """Fill the gaps between referenced blocks so the whole section is covered."""
     out: list[tuple[int, int]] = []
@@ -81,6 +119,8 @@ def serialize(document: dis.Document, replacements: dict[int, bytes],
     leave it (measured: 95 gaps, 362 bytes, in one name table) and omitting it
     shrinks the file.
     """
+    if document.profile is not None:
+        return _serialize_legacy(document, replacements, encrypt)
     arg_data = document.arg_data
     blocks = _blocks_covering_all(dis.referenced_blocks(document), len(arg_data))
 
@@ -290,7 +330,8 @@ def encoded_length(text: str, encoding: str) -> int:
             + DIALECT["terminator_length"])
 
 
-def _split_parts(entry: dis.TextEntry, translated: str) -> list[str]:
+def _split_parts(entry: dis.TextEntry, translated: str,
+                 document: dis.Document | None = None) -> list[str]:
     """Split a translation back into the entry's physical parts.
 
     A message stored across several arguments keeps its part count: the bytecode
@@ -301,6 +342,35 @@ def _split_parts(entry: dis.TextEntry, translated: str) -> list[str]:
     """
     if len(entry.offsets) == 1:
         return [translated]
+    if document is not None and document.profile is not None:
+        instructions = document.instructions[
+            entry.instruction_index:entry.instruction_index + len(entry.arg_indexes)
+        ]
+        if (len(instructions) != len(entry.arg_indexes)
+                or len({i.line for i in instructions}) != 1
+                or any(i.name not in document.profile["raw_text_commands"]
+                       or i.arg_end - i.arg_start != 1 or i.arg_start != index
+                       for i, index in zip(instructions, entry.arg_indexes))):
+            raise ImportError_("PART_COUNT_MISMATCH", f"idx={entry.idx:08d}: unproven legacy fragment boundary")
+        # These WORDs concatenate on the same source line. Keep the physical
+        # count and split only at display-unit boundaries, never inside escapes.
+        units = []
+        position = 0
+        while position < len(translated):
+            end = translated.find("}}", position + 2) if translated.startswith("{{", position) else -1
+            end = end + 2 if end >= 0 else position + 1
+            units.append(translated[position:end])
+            position = end
+        parts = []
+        cursor = 0
+        for part, index in enumerate(entry.arg_indexes[:-1]):
+            original, _ = dis.render_display(document.blob(document.arguments[index]),
+                                             dis.encoding_candidates(entry.encodings[part] or None))
+            count = min(len(original), len(units) - cursor)
+            parts.append("".join(units[cursor:cursor + count]))
+            cursor += count
+        parts.append("".join(units[cursor:]))
+        return parts
     parts = translated.split(_PART_JOIN)
     if len(parts) != len(entry.offsets):
         raise ImportError_(
@@ -312,7 +382,8 @@ def _split_parts(entry: dis.TextEntry, translated: str) -> list[str]:
 
 
 def _rejoin_speaker_pair(entry: dis.TextEntry, by_idx: dict[int, dis.TextEntry],
-                         edits: dict[int, "TextEdit"], source_name: str) -> str:
+                         edits: dict[int, "TextEdit"], source_name: str,
+                         document: dis.Document | None = None) -> str:
     """Rebuild the stored string from a speaker row and its dialogue row.
 
     Either row may be edited, so both are read: whichever was not edited
@@ -339,7 +410,22 @@ def _rejoin_speaker_pair(entry: dis.TextEntry, by_idx: dict[int, dis.TextEntry],
             "EMPTY_TRANSLATION",
             f"{source_name}: idx={name_entry.idx:08d} speaker name is empty",
         )
-    return dis._speaker_wrap(name) + current(body_entry)
+    body = current(body_entry)
+    if document is not None and document.profile is not None:
+        prefix = document.speaker_key_bytes.get(name)
+        if prefix is None:
+            table = document.profile["speaker_table"]["file_name"]
+            raise ImportError_(
+                "NAME_BINDING",
+                f"{source_name}: idx={name_entry.idx:08d} {name!r} is not a registered matching name; "
+                f"translate display names in {table}.txt instead",
+            )
+        if not any(body.startswith(opener) for opener in document.profile["speaker_table"]["body_openers"]):
+            raise ImportError_("NAME_BINDING", f"{source_name}: idx={body_entry.idx:08d} must keep its opening dialogue delimiter")
+        # The prefix is a lookup key, so even a different target codec must not
+        # re-encode it. Actual visible names are separately editable definitions.
+        return dis.as_placeholders(prefix) + body
+    return dis._speaker_wrap(name) + body
 
 
 def _wrap_delimiters_for(entry: dis.TextEntry) -> dict | None:
@@ -357,6 +443,10 @@ def _wrap_delimiters_for(entry: dis.TextEntry) -> dict | None:
 def _rebuild_payload(document: dis.Document, argument: dis.Argument, entry: dis.TextEntry,
                      text: str, encoding: str) -> bytes:
     """Re-encode one part into the exact stored representation of its argument."""
+    if document.profile is not None:
+        if argument.meta_class == dis._RAW_TEXT_CLASS:
+            return dis.encode_display(text, encoding)
+        return _legacy_literal_payload(document, argument, text, encoding)
     if argument.meta_class == dis._RAW_TEXT_CLASS:
         # Only a single-argument message stores its line breaks inline; when the
         # message spans arguments the marker was already consumed as a separator.
@@ -373,6 +463,21 @@ def _rebuild_payload(document: dis.Document, argument: dis.Argument, entry: dis.
     body = quote + dis.encode_display(text, encoding) + quote
     spec = DIALECT["arg_token"]
     return spec["string_tag"] + len(body).to_bytes(spec["length_width"], "little") + body
+
+
+def _legacy_literal_payload(document: dis.Document, argument: dis.Argument,
+                             text: str, encoding: str) -> bytes:
+    original = document.blob(argument)
+    token = dis.string_token(original, document.profile)
+    if token is None:
+        raise ImportError_("UNEDITABLE_ARGUMENT", f"sid={argument.index} is not a single string literal")
+    quote, _inner = dis.strip_literal_quotes(token.payload)
+    inner = dis.encode_display(text, encoding)
+    # ASCII delimiters are syntax; an SJIS trail byte cannot equal either quote.
+    if quote in inner:
+        raise ImportError_("LITERAL_DELIMITER", f"sid={argument.index}: translation contains its ASCII quote delimiter")
+    suffix = original[len(document.profile["literal_tag"]) + len(token.payload):]
+    return document.profile["literal_tag"] + quote + inner + quote + suffix
 
 
 def build_replacements(document: dis.Document, entries: list[dis.TextEntry],
@@ -429,11 +534,11 @@ def build_replacements(document: dis.Document, entries: list[dis.TextEntry],
                 changed += 1
                 continue
             handled_pairs.add(pair_key)
-            text = _rejoin_speaker_pair(entry, by_idx, edits, source_name)
+            text = _rejoin_speaker_pair(entry, by_idx, edits, source_name, document)
         else:
             text = edit.target_row
 
-        parts = _split_parts(entry, text)
+        parts = _split_parts(entry, text, document)
         wrap_delimiters = _wrap_delimiters_for(entry)
         for position, part in enumerate(parts):
             argument = document.arguments[entry.arg_indexes[position]]
@@ -459,6 +564,7 @@ def build_replacements(document: dis.Document, entries: list[dis.TextEntry],
                 grew += 1
         changed += 1
 
+    _validate_legacy_bindings(document, entries, replacements, encoding)
     return replacements, {
         "changed_entries": changed,
         "unchanged_entries": unchanged,
@@ -470,6 +576,73 @@ def build_replacements(document: dis.Document, entries: list[dis.TextEntry],
 # --------------------------------------------------------------------------
 # Verification after repack
 # --------------------------------------------------------------------------
+def _verify_legacy(document: dis.Document, rebuilt: dis.Document,
+                   replacements: dict[int, bytes], identical: bool,
+                   certificate: dict) -> dict:
+    if (rebuilt.encrypted, rebuilt.key) != (document.encrypted, document.key):
+        raise RepackError("legacy wrapper changed")
+    for name, value in document.header.items():
+        if name != "arg_data_len" and rebuilt.header.get(name) != value:
+            raise RepackError(f"legacy header {name} changed")
+    if rebuilt.instructions != document.instructions:
+        raise RepackError("legacy instruction boundaries or source lines changed")
+    if len(rebuilt.arguments) != len(document.arguments):
+        raise RepackError("legacy argument site count changed")
+    if rebuilt.arg_data[:len(document.arg_data)] != document.arg_data:
+        raise RepackError("legacy original pool bytes changed")
+
+    code_start, code_len = document.section_offsets["code"]
+    old_code = bytearray(document.plain[code_start:code_start + code_len])
+    new_code = bytearray(rebuilt.plain[code_start:code_start + code_len])
+    cursor = len(document.arg_data)
+    collisions = 0
+    sites = []
+    edited_offsets = {document.arguments[index].offset for index in replacements}
+    for before, after in zip(document.arguments, rebuilt.arguments):
+        if (before.index, before.meta, before.value_flags, before.is_immediate,
+                before.is_branch_target, before.site_offset) != (
+                after.index, after.meta, after.value_flags, after.is_immediate,
+                after.is_branch_target, after.site_offset):
+            raise RepackError(f"legacy site {before.index} changed identity or type")
+        payload = replacements.get(before.index)
+        if payload is None:
+            if (before.length, before.offset) != (after.length, after.offset):
+                raise RepackError(f"legacy site {before.index}: unedited fields changed")
+            if before.owns_bytes and document.blob(before) != rebuilt.blob(after):
+                raise RepackError(f"legacy site {before.index}: unedited value changed")
+            if before.is_immediate:
+                collisions += int(before.length in edited_offsets) + int(before.offset in edited_offsets)
+            continue
+        if not before.owns_bytes or (after.length, after.offset) != (len(payload), cursor):
+            raise RepackError(f"legacy site {before.index}: replacement address or length is wrong")
+        if rebuilt.blob(after) != payload:
+            raise RepackError(f"legacy site {before.index}: replacement value is wrong")
+        at = before.site_offset - code_start
+        old_code[at:at + _LENGTH_OFFSET.size] = bytes(_LENGTH_OFFSET.size)
+        new_code[at:at + _LENGTH_OFFSET.size] = bytes(_LENGTH_OFFSET.size)
+        sites.append({
+            "argument": before.index, "site_offset": before.site_offset,
+            "old_offset": before.offset, "old_length": before.length,
+            "new_offset": cursor, "new_length": len(payload),
+            "payload_sha256": dis.sha256_bytes(payload),
+            "policy": "private-copy-and-redirect",
+        })
+        cursor += len(payload)
+    if old_code != new_code:
+        raise RepackError("legacy bytes outside edited length/offset sites changed")
+    if len(rebuilt.arg_data) != cursor:
+        raise RepackError("legacy pool growth is not fully explained by replacement payloads")
+    return {
+        "identical": identical, "byte_coverage": certificate["byte_coverage"],
+        "site_count": len(rebuilt.arguments), "preserved_value_collisions": collisions,
+        "size_delta": len(rebuilt.raw) - len(document.raw),
+        "strategy": "pointer-rewrite" if replacements else "identity",
+        "original_pool_preserved": True, "control_fields_preserved": True,
+        "source_sha256": document.source_sha256, "output_sha256": rebuilt.source_sha256,
+        "relocations": sites, "runtime_validation": "not_verified",
+    }
+
+
 def verify(document: dis.Document, output: bytes, replacements: dict[int, bytes],
            expect_identical: bool) -> dict:
     """Re-parse the output and check every property the edit kind requires.
@@ -487,6 +660,8 @@ def verify(document: dis.Document, output: bytes, replacements: dict[int, bytes]
     certificate = dis.coverage_certificate(rebuilt)
     if certificate["gaps"] or certificate["overlaps"]:
         raise RepackError("rebuilt file does not re-parse with full byte coverage")
+    if document.profile is not None:
+        return _verify_legacy(document, rebuilt, replacements, identical, certificate)
 
     # Site isomorphism: same number of sites, one-to-one by index, same class.
     if len(rebuilt.arguments) != len(document.arguments):
@@ -555,6 +730,9 @@ def diff_texts(fresh: str, user: str, path: str) -> dict[int, TextEdit]:
             f"{path}: this file was exported from a different version of the script; "
             "re-export the text before importing",
         )
+    if (fresh_headers.get("src_id") is not None
+            and user_headers.get("src_id") != fresh_headers["src_id"]):
+        raise ImportError_("SRC_ID", f"{path}: source file identity does not match this script")
     part = user_headers.get("part", "1/1")
     if part != "1/1":
         index, _, total = part.partition("/")
@@ -656,29 +834,61 @@ class RepackResult:
     written: str = ""
     skipped: str = ""
     error: str = ""
+    verification: dict = field(default_factory=dict)
 
 
 def _asm_string_edits_to_replacements(document: dis.Document, asm_edits: dict[int, str],
                                       encoding: str) -> dict[int, bytes]:
     replacements: dict[int, bytes] = {}
+    editable = None
+    if document.profile is not None:
+        editable = {index for entry in dis.extract_text_entries(document)
+                    if entry.translate_policy != "frozen" for index in entry.arg_indexes}
     for sid, value in asm_edits.items():
         if sid < 0 or sid >= len(document.arguments):
             raise ImportError_("ASM_SID_UNKNOWN", f"sid={sid} is not an argument of this file")
         argument = document.arguments[sid]
+        if editable is not None and sid not in editable:
+            raise ImportError_("UNEDITABLE_ARGUMENT", f"sid={sid}: legacy ASM edits are limited to exported text")
         if argument.meta_class == dis._RAW_TEXT_CLASS:
             replacements[sid] = dis.encode_display(value, encoding)
             continue
-        token = dis.string_token(document.blob(argument))
+        token = dis.string_token(document.blob(argument), document.profile)
         if token is None:
             raise ImportError_("UNEDITABLE_ARGUMENT", f"sid={sid} is not a single string token")
         quote, _inner = dis.strip_literal_quotes(token.payload)
         stripped = value
         if quote and stripped.startswith(quote.decode("ascii")) and stripped.endswith(quote.decode("ascii")):
             stripped = stripped[1:-1]
+        if document.profile is not None:
+            replacements[sid] = _legacy_literal_payload(document, argument, stripped, encoding)
+            continue
         body = quote + dis.encode_display(stripped, encoding) + quote
         spec = DIALECT["arg_token"]
         replacements[sid] = spec["string_tag"] + len(body).to_bytes(spec["length_width"], "little") + body
     return replacements
+
+
+def _validate_legacy_bindings(document: dis.Document, entries: list[dis.TextEntry],
+                              replacements: dict[int, bytes], encoding: str) -> None:
+    if document.profile is None or not replacements:
+        return
+    spec = document.profile["speaker_table"]
+    prefixes = None
+    for entry in entries:
+        if entry.tag != "msg" or not set(entry.arg_indexes).intersection(replacements):
+            continue
+        joined = b"".join(replacements.get(index, document.blob(document.arguments[index]))
+                          for index in entry.arg_indexes)
+        limit = document.profile["max_message_bytes"]
+        if len(joined) > limit:
+            raise ImportError_("LENGTH_OVERFLOW", f"idx={entry.idx:08d}: message uses {len(joined)} bytes, engine limit is {limit}")
+        if entry.role == "body":
+            if prefixes is None:
+                prefixes = tuple(key + opener.encode(encoding) for key in document.speaker_key_bytes.values()
+                                 for opener in spec["body_openers"])
+            if not joined.startswith(prefixes):
+                raise ImportError_("NAME_BINDING", f"idx={entry.idx:08d}: edited text no longer matches the game's name table")
 
 
 def repack_one(source: pathlib.Path, root: pathlib.Path, text_dir: pathlib.Path,
@@ -694,14 +904,13 @@ def repack_one(source: pathlib.Path, root: pathlib.Path, text_dir: pathlib.Path,
         return RepackResult(source.name, ok=False, error=str(exc))
 
     encoding = target_encoding or DIALECT["encodings"]["target"]
-    entries = dis.extract_text_entries(document, source_encoding)
-
     text_path = dis.mirror_path(source, root, text_dir / "texts", ".txt")
     asm_path = dis.mirror_path(source, root, text_dir / "asm", ".asm.txt")
 
     text_edits: dict[int, TextEdit] = {}
     asm_edits: dict[int, str] = {}
     try:
+        entries = dis.extract_text_entries(document, source_encoding)
         if text_path.is_file():
             fresh = dis.render_texts(document, entries, encoding, source_encoding)
             user = text_path.read_text(encoding=DIALECT["encodings"]["text_file"])
@@ -731,9 +940,12 @@ def repack_one(source: pathlib.Path, root: pathlib.Path, text_dir: pathlib.Path,
                 raise ConflictError(conflicts)
             replacements.update(asm_replacements)
 
+        _validate_legacy_bindings(document, entries, replacements, encoding)
+        if replacements:
+            verify(document, serialize(document, {}), {}, expect_identical=True)
         output = serialize(document, replacements)
         report = verify(document, output, replacements, expect_identical=not replacements)
-    except RepackError as exc:
+    except (RepackError, dis.DisassemblyError, UnicodeError, ValueError) as exc:
         return RepackResult(source.name, ok=False, error=str(exc))
 
     written = ""
@@ -744,6 +956,7 @@ def repack_one(source: pathlib.Path, root: pathlib.Path, text_dir: pathlib.Path,
         # Transaction: write to tmp, then atomically rename into place.
         temporary = destination.with_suffix(destination.suffix + ".tmp")
         temporary.write_bytes(output)
+        verify(document, temporary.read_bytes(), replacements, expect_identical=not replacements)
         os.replace(temporary, destination)
         written = str(destination)
 
@@ -757,6 +970,7 @@ def repack_one(source: pathlib.Path, root: pathlib.Path, text_dir: pathlib.Path,
         identical=report["identical"],
         preserved_value_collisions=report["preserved_value_collisions"],
         written=written,
+        verification=report,
     )
 
 
@@ -768,6 +982,10 @@ def repack(root: pathlib.Path, text_dir: pathlib.Path, out_dir: pathlib.Path, *,
         raise RepackError(f"no {dis.SCRIPT_SUFFIX} files found under {root}")
     if not (text_dir / "texts").is_dir() and not (text_dir / "asm").is_dir():
         raise RepackError(f"no texts/ or asm/ directory under {text_dir}; export text first")
+    source_paths = {path.resolve() for path in sources}
+    if any(dis.mirror_path(path, root, out_dir, "").with_name(path.name).resolve() in source_paths
+           for path in sources):
+        raise RepackError("SOURCE_OVERWRITE: choose an output directory separate from the original scripts")
     if not dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -798,8 +1016,11 @@ def repack(root: pathlib.Path, text_dir: pathlib.Path, out_dir: pathlib.Path, *,
         "preserved_value_collisions": sum(r.preserved_value_collisions for r in results),
         "skipped": [{"file": r.name, "reason": r.skipped} for r in results if r.skipped],
         "failures": [{"file": r.name, "error": r.error} for r in results if not r.ok],
-        "strategy": "full-layout",
+        "strategies": sorted({r.verification.get("strategy", "full-layout") for r in results if r.verification}),
+        "verification": {r.name: r.verification for r in results if r.verification},
+        "runtime_validation": "not_verified",
     }
+    summary["strategy"] = "+".join(summary["strategies"])
     if not dry_run:
         reports = out_dir / "reports"
         reports.mkdir(parents=True, exist_ok=True)
