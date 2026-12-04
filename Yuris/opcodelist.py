@@ -112,6 +112,7 @@ LEGACY_PROFILES = {
             "key_operand": b"H$01094 ( H@01313 ) ",
             "display_operand": b"H$01095 ( H@01313 ) ",
             "body_openers": ["「", "（", "『"],
+            "masked_key_prefixes": ["？"],
             "tag_source": "binding",
             "row_tag": "name",
             "split_row": True,

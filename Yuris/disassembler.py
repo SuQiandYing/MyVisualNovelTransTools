@@ -365,6 +365,14 @@ class TextEntry:
     wraps: tuple[bool, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class SpeakerDefinition:
+    key: str
+    raw_key: bytes
+    display_argument: int
+    source_display: str
+
+
 @dataclass(slots=True)
 class Document:
     path: pathlib.Path
@@ -386,6 +394,7 @@ class Document:
     name_bindings: list[dict] = field(default_factory=list)
     name_table_source: dict | None = None
     speaker_key_bytes: dict[str, bytes] = field(default_factory=dict)
+    speaker_definitions: tuple[SpeakerDefinition, ...] = ()
 
     @property
     def source_sha256(self) -> str:
@@ -1014,6 +1023,35 @@ def legacy_name_table_fingerprint(table: Document) -> str | None:
     return sha256_bytes(protected)
 
 
+def _legacy_speaker_definitions(table: Document, encodings: tuple[str, ...]) -> tuple[SpeakerDefinition, ...]:
+    spec = table.profile["speaker_table"]
+    definitions = []
+    for instruction in table.instructions:
+        args = table.args_of(instruction)
+        if (instruction.name != spec["command"] or len(args) != 2
+                or table.blob(args[0]) != spec["key_operand"]):
+            continue
+        decoded = _literal_display(table, args[1], encodings)
+        if decoded is None or decoded[1] is None:
+            raise DisassemblyError(f"invalid speaker key in {table.path} at instruction {instruction.index}")
+        # The protected table assigns key and display to the same array index
+        # in consecutive LETs, with no intervening index write or branch.
+        following = table.instructions[instruction.index + 1:instruction.index + 2]
+        display_args = table.args_of(following[0]) if following else ()
+        if (not following or following[0].name != spec["command"] or len(display_args) != 2
+                or table.blob(display_args[0]) != spec["display_operand"]):
+            raise DisassemblyError(f"unbound display name in {table.path} at instruction {instruction.index}")
+        display = _literal_display(table, display_args[1], encodings)
+        if display is None:
+            raise DisassemblyError(f"invalid display name in {table.path} at instruction {following[0].index}")
+        token = string_token(table.blob(args[1]), table.profile)
+        _quote, raw_key = strip_literal_quotes(token.payload)
+        definitions.append(SpeakerDefinition(decoded[0], raw_key, display_args[1].index, display[0]))
+    if not definitions:
+        raise DisassemblyError(f"no speaker keys in {table.path}")
+    return tuple(definitions)
+
+
 def _legacy_speaker_keys(document: Document, encodings: tuple[str, ...]) -> tuple[str, ...]:
     spec = document.profile.get("speaker_table") if document.profile else None
     if spec is None:
@@ -1030,25 +1068,15 @@ def _legacy_speaker_keys(document: Document, encodings: tuple[str, ...]) -> tupl
     if (table.profile is None or (digest != spec["sha256"]
             and legacy_name_table_fingerprint(table) != spec["protected_sha256"])):
         raise DisassemblyError(f"v{document.header['version']}: unsupported name table {path}")
-    keys = []
+    document.speaker_definitions = _legacy_speaker_definitions(table, encodings)
     document.speaker_key_bytes.clear()
-    for instruction in table.instructions:
-        args = table.args_of(instruction)
-        if instruction.name != spec["command"] or len(args) != 2:
-            continue
-        if table.blob(args[0]) != spec["key_operand"]:
-            continue
-        decoded = _literal_display(table, args[1], encodings)
-        if decoded is None or decoded[1] is None:
-            raise DisassemblyError(f"invalid speaker key in {path} at instruction {instruction.index}")
-        keys.append(decoded[0])
-        token = string_token(table.blob(args[1]), table.profile)
-        _quote, raw_key = strip_literal_quotes(token.payload)
-        document.speaker_key_bytes[decoded[0]] = raw_key
-    if not keys:
-        raise DisassemblyError(f"no speaker keys in {path}")
-    document.name_table_source = {"file": spec["file_name"], "sha256": digest, "keys": len(keys)}
-    return tuple(dict.fromkeys(keys))
+    for definition in document.speaker_definitions:
+        previous = document.speaker_key_bytes.setdefault(definition.key, definition.raw_key)
+        if previous != definition.raw_key:
+            raise DisassemblyError(f"ambiguous speaker key in {path}: {definition.key!r}")
+    document.name_table_source = {"file": spec["file_name"], "sha256": digest,
+                                  "keys": len(document.speaker_definitions)}
+    return tuple(document.speaker_key_bytes)
 
 
 def _legacy_speaker_of(text: str, keys: tuple[str, ...], spec: dict) -> tuple[str | None, str]:

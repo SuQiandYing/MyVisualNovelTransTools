@@ -169,6 +169,15 @@ class LegacyTests(unittest.TestCase):
         replacements, _ = asm.build_replacements(doc, entries, {2: replacement}, "gbk", doc.name)
         self.assertEqual(replacements[0], "話者甲".encode("cp932") + "「译文」".encode("gbk"))
 
+    def test_scene_lookup_does_not_depend_on_display_name_encoding(self):
+        table = dis.parse(self.table_path)
+        entries = dis.extract_text_entries(table)
+        edit = asm.TextEdit(1, "name", entries[0].source, "译")
+        replacements, _ = asm.build_replacements(table, entries, {1: edit}, "gbk", table.name)
+        self.table_path.write_bytes(asm.serialize(table, replacements))
+        scene = self.parse([(77, 1, [(0, 0, "話者甲「台詞」".encode("cp932"))])])
+        self.assertEqual([e.source for e in dis.extract_text_entries(scene)], ["話者甲", "「台詞」"])
+
     def test_multifragment_name_body_edits_and_shortening(self):
         doc = self.parse([(77, 3, [(0, 0, "話者乙「".encode("cp932"))]),
                           (77, 3, [(0, 0, "1……」".encode("cp932"))]), (53, 3, [])])
@@ -307,6 +316,185 @@ class LegacyTests(unittest.TestCase):
         self.table_path.write_bytes(self.table_path.read_bytes() + b"!")
         with self.assertRaisesRegex(dis.DisassemblyError, "unsupported name table"):
             dis.extract_text_entries(self.parse([(77, 1, [(0, 0, b"text")])]))
+
+    def export_edits(self, source, values, *, encoding="cp932", projection=None):
+        projection = projection or self.root / "translation"
+        entries = dis.extract_text_entries(dis.parse(source))
+        user = dis.render_texts(dis.parse(source), entries, encoding)
+        for entry in entries:
+            if entry.idx in values:
+                user = user.replace(f"●{entry.idx:08d}●{entry.tag}●{entry.source}\n",
+                                    f"●{entry.idx:08d}●{entry.tag}●{values[entry.idx]}\n")
+        path = dis.mirror_path(source, self.root, projection / "texts", ".txt")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(user, "utf-8-sig")
+        return projection
+
+    def append_name_definition(self, key, display):
+        doc = dis.parse(self.table_path)
+        instructions = [(i.opcode, i.line, [(a.slot, a.meta_class | a.value_flags, doc.blob(a))
+                                          for a in doc.args_of(i)]) for i in doc.instructions]
+        instructions += [
+            (34, 5, [(0, 3, b"H$01094 ( H@01313 ) "), (0, 3, literal(key))]),
+            (34, 6, [(0, 3, b"H$01095 ( H@01313 ) "), (0, 3, literal(display))]),
+        ]
+        raw = legacy_file(instructions)
+        self.table_path.write_bytes(raw)
+        spec = dis.DIALECT["legacy_profiles"][201]["speaker_table"]
+        spec["sha256"] = hashlib.sha256(raw).hexdigest()
+        table = dis.parse(self.table_path)
+        spec["original_pool_size"] = len(table.arg_data)
+        spec["protected_sha256"] = dis.legacy_name_table_fingerprint(table)
+
+    def test_batch_accepts_translated_speaker_with_verified_name_table(self):
+        # Sort the scene before its table to exercise the batch dependency.
+        scene = self.root / "a_scene.ybn"
+        raw = legacy_file([(77, 1, [(0, 0, "話者甲「台詞」".encode("cp932"))])])
+        scene.write_bytes(raw)
+        original_table = self.table_path.read_bytes()
+        projection = self.export_edits(scene, {1: "人物甲", 2: "「翻訳した台詞」"})
+        self.export_edits(self.table_path, {1: "人物甲"})
+        text_before = {p: p.read_bytes() for p in projection.rglob("*.txt")}
+        output = self.root / "rebuilt"
+        result = asm.repack(self.root, projection, output)
+        self.assertFalse(result["failures"], result["failures"])
+        rebuilt = dis.parse(output / scene.name)
+        self.assertEqual(rebuilt.blob(rebuilt.arguments[0]).decode("cp932"), "話者甲「翻訳した台詞」")
+        names = dis.extract_text_entries(dis.parse(output / self.table_path.name))
+        self.assertEqual(names[0].source, "人物甲")
+        self.assertEqual(result["name_alias_entries"], 1)
+        self.assertEqual(scene.read_bytes(), raw)
+        self.assertEqual(self.table_path.read_bytes(), original_table)
+        self.assertTrue(all(p.read_bytes() == data for p, data in text_before.items()))
+
+    def test_batch_translated_name_only_keeps_matching_key_and_dry_run_writes_nothing(self):
+        scene = self.root / "scene.ybn"
+        scene.write_bytes(legacy_file([(77, 1, [(0, 0, "話者甲「台詞」".encode("cp932"))])]))
+        projection = self.export_edits(scene, {1: "人物甲"})
+        self.export_edits(self.table_path, {1: "人物甲"})
+        output = self.root / "preview"
+        result = asm.repack(self.root, projection, output, dry_run=True)
+        self.assertFalse(result["failures"], result["failures"])
+        self.assertEqual(result["name_alias_entries"], 1)
+        self.assertEqual(result["files_changed"], 1)
+        self.assertFalse(output.exists())
+
+    def test_batch_resolves_masked_name_without_revealing_identity(self):
+        self.append_name_definition("？話者甲", "？")
+        scene = self.root / "scene.ybn"
+        scene.write_bytes(legacy_file([(77, 1, [(0, 0, "？話者甲「台詞」".encode("cp932"))])]))
+        projection = self.export_edits(scene, {1: "？人物甲", 2: "「翻訳」"})
+        self.export_edits(self.table_path, {1: "人物甲"})
+        output = self.root / "rebuilt"
+        result = asm.repack(self.root, projection, output)
+        self.assertFalse(result["failures"], result["failures"])
+        rebuilt = dis.parse(output / scene.name)
+        self.assertEqual(rebuilt.blob(rebuilt.arguments[0]).decode("cp932"), "？話者甲「翻訳」")
+        names = dis.extract_text_entries(dis.parse(output / self.table_path.name))
+        self.assertEqual([e.source for e in names], ["人物甲", "話者乙", "？"])
+
+    def test_batch_refuses_scene_alias_missing_from_table(self):
+        scene = self.root / "scene.ybn"
+        scene.write_bytes(legacy_file([(77, 1, [(0, 0, "話者甲「台詞」".encode("cp932"))])]))
+        projection = self.export_edits(scene, {1: "別の訳名"})
+        self.export_edits(self.table_path, {1: "人物甲"})
+        result = asm.repack(self.root, projection, self.root / "rebuilt")
+        failures = {f["file"]: f["error"] for f in result["failures"]}
+        self.assertIn("NAME_BINDING", failures[scene.name])
+        self.assertFalse((self.root / "rebuilt" / scene.name).exists())
+
+    def test_single_scene_cannot_use_an_unbuilt_name_table_translation(self):
+        scene = self.root / "scene.ybn"
+        scene.write_bytes(legacy_file([(77, 1, [(0, 0, "話者甲「台詞」".encode("cp932"))])]))
+        projection = self.export_edits(scene, {1: "人物甲"})
+        self.export_edits(self.table_path, {1: "人物甲"})
+        result = asm.repack(scene, projection, self.root / "rebuilt")
+        self.assertEqual(len(result["failures"]), 1)
+        self.assertIn("NAME_BINDING", result["failures"][0]["error"])
+
+    def test_batch_refuses_translation_that_also_switches_registered_speaker(self):
+        scene = self.root / "scene.ybn"
+        scene.write_bytes(legacy_file([(77, 1, [(0, 0, "話者甲「台詞」".encode("cp932"))])]))
+        projection = self.export_edits(scene, {1: "話者乙"})
+        self.export_edits(self.table_path, {1: "話者乙"})
+        result = asm.repack(self.root, projection, self.root / "rebuilt")
+        failures = {f["file"]: f["error"] for f in result["failures"]}
+        self.assertIn("NAME_BINDING", failures[scene.name])
+        self.assertIn("ambiguous", failures[scene.name])
+
+    def test_batch_alias_keeps_original_lookup_bytes_with_gbk_translations(self):
+        scene = self.root / "scene.ybn"
+        scene.write_bytes(legacy_file([(77, 1, [(0, 0, "話者甲「台詞」".encode("cp932"))])]))
+        projection = self.export_edits(scene, {1: "译名甲", 2: "「译文」"}, encoding="gbk")
+        self.export_edits(self.table_path, {1: "译名甲"}, encoding="gbk")
+        output = self.root / "rebuilt"
+        result = asm.repack(self.root, projection, output, target_encoding="gbk")
+        self.assertFalse(result["failures"], result["failures"])
+        rebuilt = dis.parse(output / scene.name)
+        self.assertEqual(rebuilt.blob(rebuilt.arguments[0]),
+                         "話者甲".encode("cp932") + "「译文」".encode("gbk"))
+        table = dis.parse(output / self.table_path.name)
+        self.assertEqual(table.blob(table.arguments[3]), b'M"' + "译名甲".encode("gbk") + b'" ')
+
+    def test_duplicate_matching_keys_require_consistent_display_translations(self):
+        self.append_name_definition("話者甲", "話者甲")
+        projection = self.export_edits(self.table_path, {1: "人物甲", 3: "別の訳名"})
+        output = self.root / "rebuilt"
+        result = asm.repack(self.table_path, projection, output)
+        self.assertEqual(len(result["failures"]), 1)
+        self.assertIn("conflicting display-name", result["failures"][0]["error"])
+        self.assertFalse((output / self.table_path.name).exists())
+        self.export_edits(self.table_path, {1: "人物甲", 3: "人物甲"})
+        result = asm.repack(self.table_path, projection, output)
+        self.assertFalse(result["failures"], result["failures"])
+
+    def test_failed_name_table_cannot_authorize_scene_aliases(self):
+        scene = self.root / "scene.ybn"
+        scene.write_bytes(legacy_file([(77, 1, [(0, 0, "話者甲「台詞」".encode("cp932"))])]))
+        projection = self.export_edits(scene, {1: "人物甲"})
+        self.export_edits(self.table_path, {1: "人物甲"})
+        table_text = projection / "texts" / (self.table_path.name + ".txt")
+        table_text.write_text(table_text.read_text("utf-8-sig").replace(
+            "○00000001○name○話者甲", "○00000001○name○別の原文"), "utf-8-sig")
+        result = asm.repack(self.root, projection, self.root / "rebuilt")
+        failures = {f["file"]: f["error"] for f in result["failures"]}
+        self.assertIn("SOURCE_ANCHOR", failures[self.table_path.name])
+        self.assertIn("NAME_BINDING", failures[scene.name])
+        self.assertFalse((self.root / "rebuilt" / scene.name).exists())
+
+    def test_name_table_asm_edits_supply_the_same_verified_aliases(self):
+        scene = self.root / "scene.ybn"
+        scene.write_bytes(legacy_file([(77, 1, [(0, 0, "話者甲「台詞」".encode("cp932"))])]))
+        projection = self.export_edits(scene, {1: "人物甲"})
+        listing = dis.render_asm(dis.parse(self.table_path))
+        # The first occurrence is the matching key, the second its display.
+        key_line = '.string "話者甲"'
+        before, _, after = listing.partition(key_line)
+        after = after.replace(key_line, '.string "人物甲"', 1)
+        asm_path = projection / "asm" / (self.table_path.name + ".asm.txt")
+        asm_path.parent.mkdir(parents=True)
+        asm_path.write_text(before + key_line + after, "utf-8")
+        result = asm.repack(self.root, projection, self.root / "rebuilt")
+        self.assertFalse(result["failures"], result["failures"])
+        self.assertEqual(result["name_alias_entries"], 1)
+
+    def test_aliases_are_scoped_to_the_source_name_table_directory(self):
+        scene_raw = legacy_file([(77, 1, [(0, 0, "話者甲「台詞」".encode("cp932"))])])
+        first = self.root / "scene.ybn"
+        second = self.root / "other" / "scene.ybn"
+        second.parent.mkdir()
+        first.write_bytes(scene_raw)
+        second.write_bytes(scene_raw)
+        (second.parent / self.table_path.name).write_bytes(self.table_path.read_bytes())
+        projection = self.export_edits(first, {1: "人物甲"})
+        self.export_edits(second, {1: "人物甲"})
+        self.export_edits(self.table_path, {1: "人物甲"})
+        output = self.root / "rebuilt"
+        result = asm.repack(self.root, projection, output)
+        self.assertEqual(len(result["failures"]), 1)
+        self.assertIn("NAME_BINDING", result["failures"][0]["error"])
+        self.assertTrue((output / first.name).is_file())
+        self.assertFalse((output / "other" / second.name).exists())
 
     def test_corrupt_headers_and_pool_ranges_are_failures(self):
         valid = legacy_file([(77, 1, [(0, 0, b"text")])], encrypted=False)

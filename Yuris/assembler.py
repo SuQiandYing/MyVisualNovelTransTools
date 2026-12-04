@@ -383,7 +383,8 @@ def _split_parts(entry: dis.TextEntry, translated: str,
 
 def _rejoin_speaker_pair(entry: dis.TextEntry, by_idx: dict[int, dis.TextEntry],
                          edits: dict[int, "TextEdit"], source_name: str,
-                         document: dis.Document | None = None) -> str:
+                         document: dis.Document | None = None,
+                         speaker_aliases: dict[str, tuple[str, ...]] | None = None) -> str:
     """Rebuild the stored string from a speaker row and its dialogue row.
 
     Either row may be edited, so both are read: whichever was not edited
@@ -412,13 +413,23 @@ def _rejoin_speaker_pair(entry: dis.TextEntry, by_idx: dict[int, dis.TextEntry],
         )
     body = current(body_entry)
     if document is not None and document.profile is not None:
-        prefix = document.speaker_key_bytes.get(name)
+        key = name
+        if name != name_entry.source and name in (speaker_aliases or {}).get(name_entry.source, ()):
+            if name in document.speaker_key_bytes:
+                raise ImportError_(
+                    "NAME_BINDING",
+                    f"{source_name}: idx={name_entry.idx:08d} {name!r} is ambiguous: "
+                    "both a translated display name and another registered matching key; "
+                    "keep the original scene name to retain its speaker",
+                )
+            key = name_entry.source
+        prefix = document.speaker_key_bytes.get(key)
         if prefix is None:
-            table = document.profile["speaker_table"]["file_name"]
             raise ImportError_(
                 "NAME_BINDING",
-                f"{source_name}: idx={name_entry.idx:08d} {name!r} is not a registered matching name; "
-                f"translate display names in {table}.txt instead",
+                f"{source_name}: idx={name_entry.idx:08d} {name!r} does not match its verified "
+                "display-name translation or a registered matching key; "
+                "include the translated name table in the same batch and use its matching translation",
             )
         if not any(body.startswith(opener) for opener in document.profile["speaker_table"]["body_openers"]):
             raise ImportError_("NAME_BINDING", f"{source_name}: idx={body_entry.idx:08d} must keep its opening dialogue delimiter")
@@ -482,7 +493,8 @@ def _legacy_literal_payload(document: dis.Document, argument: dis.Argument,
 
 def build_replacements(document: dis.Document, entries: list[dis.TextEntry],
                        edits: dict[int, TextEdit], encoding: str,
-                       source_name: str) -> tuple[dict[int, bytes], dict]:
+                       source_name: str, *,
+                       speaker_aliases: dict[str, tuple[str, ...]] | None = None) -> tuple[dict[int, bytes], dict]:
     """Validate edits against the IR and turn them into per-argument payloads.
 
     Runs the import checks in order and refuses the whole file on any failure.
@@ -493,6 +505,7 @@ def build_replacements(document: dis.Document, entries: list[dis.TextEntry],
     unchanged = 0
     grew = 0
     delta = 0
+    name_alias_entries = 0
     # A speaker/body pair shares one stored string, so both rows must be resolved
     # together — writing them independently would make the second overwrite the
     # first.  Handled once, keyed by the lower idx of the pair.
@@ -529,12 +542,15 @@ def build_replacements(document: dis.Document, entries: list[dis.TextEntry],
             )
 
         if entry.role in ("speaker", "body"):
+            if (document.profile is not None and entry.role == "speaker"
+                    and edit.target_row in (speaker_aliases or {}).get(entry.source, ())):
+                name_alias_entries += 1
             pair_key = min(idx, entry.pair_idx or idx)
             if pair_key in handled_pairs:
                 changed += 1
                 continue
             handled_pairs.add(pair_key)
-            text = _rejoin_speaker_pair(entry, by_idx, edits, source_name, document)
+            text = _rejoin_speaker_pair(entry, by_idx, edits, source_name, document, speaker_aliases)
         else:
             text = edit.target_row
 
@@ -558,6 +574,8 @@ def build_replacements(document: dis.Document, entries: list[dis.TextEntry],
                 raise ImportError_(
                     "PLACEHOLDER_BROKEN", f"{source_name}: idx={idx:08d} {exc}"
                 ) from exc
+            if payload == document.blob(argument):
+                continue
             replacements[argument.index] = payload
             delta += len(payload) - argument.length
             if len(payload) > argument.length:
@@ -570,6 +588,7 @@ def build_replacements(document: dis.Document, entries: list[dis.TextEntry],
         "unchanged_entries": unchanged,
         "grown_parts": grew,
         "byte_delta": delta,
+        "name_alias_entries": name_alias_entries,
     }
 
 
@@ -835,6 +854,44 @@ class RepackResult:
     skipped: str = ""
     error: str = ""
     verification: dict = field(default_factory=dict)
+    speaker_aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    name_alias_entries: int = 0
+
+
+def _legacy_name_aliases(document: dis.Document, entries: list[dis.TextEntry],
+                         replacements: dict[int, bytes], encoding: str) -> dict[str, tuple[str, ...]]:
+    if document.profile is None or document.name != document.profile["speaker_table"]["file_name"]:
+        return {}
+    by_argument = {entry.arg_indexes[0]: entry for entry in entries if entry.tag == "name" and not entry.role}
+    displays: dict[str, str] = {}
+    visible_keys = set()
+    for definition in document.speaker_definitions:
+        entry = by_argument[definition.display_argument]
+        value = entry.source
+        payload = replacements.get(definition.display_argument)
+        if payload is not None:
+            token = dis.string_token(payload, document.profile)
+            _quote, inner = dis.strip_literal_quotes(token.payload)
+            value, codec = dis.render_display(inner, (encoding,))
+            if codec is None:
+                raise ImportError_("NAME_BINDING", f"display name for {definition.key!r} cannot be decoded in {encoding}")
+        previous = displays.setdefault(definition.key, value)
+        if previous != value:
+            raise ImportError_("NAME_BINDING", f"matching key {definition.key!r} has conflicting display-name translations")
+        if definition.key == definition.source_display:
+            visible_keys.add(definition.key)
+
+    aliases = {key: {value} for key, value in displays.items()}
+    for definition in document.speaker_definitions:
+        for prefix in document.profile["speaker_table"].get("masked_key_prefixes", ()):
+            if definition.source_display != prefix or not definition.key.startswith(prefix):
+                continue
+            base_key = definition.key[len(prefix):]
+            if base_key in visible_keys:
+                # This is an editor alias only. The masked table row still
+                # supplies the actual display, so its identity stays hidden.
+                aliases[definition.key].add(displays[definition.key] + displays[base_key])
+    return {key: tuple(sorted(values)) for key, values in aliases.items()}
 
 
 def _asm_string_edits_to_replacements(document: dis.Document, asm_edits: dict[int, str],
@@ -894,7 +951,8 @@ def _validate_legacy_bindings(document: dis.Document, entries: list[dis.TextEntr
 def repack_one(source: pathlib.Path, root: pathlib.Path, text_dir: pathlib.Path,
                out_dir: pathlib.Path, *, target_encoding: str | None = None,
                source_encoding: str | None = None, dry_run: bool = False,
-               command_table: dis.CommandTable | None = None) -> RepackResult:
+               command_table: dis.CommandTable | None = None,
+               speaker_aliases: dict[str, tuple[str, ...]] | None = None) -> RepackResult:
     """Repack one source file from whichever editing surfaces exist for it."""
     try:
         document = dis.parse(source, command_table=command_table)
@@ -923,7 +981,7 @@ def repack_one(source: pathlib.Path, root: pathlib.Path, text_dir: pathlib.Path,
             if user_asm != fresh_asm:
                 asm_edits = diff_asm(fresh_asm, user_asm, str(asm_path))
         replacements, stats = build_replacements(
-            document, entries, text_edits, encoding, source.name
+            document, entries, text_edits, encoding, source.name, speaker_aliases=speaker_aliases
         )
         if asm_edits:
             asm_replacements = _asm_string_edits_to_replacements(document, asm_edits, encoding)
@@ -945,6 +1003,7 @@ def repack_one(source: pathlib.Path, root: pathlib.Path, text_dir: pathlib.Path,
             verify(document, serialize(document, {}), {}, expect_identical=True)
         output = serialize(document, replacements)
         report = verify(document, output, replacements, expect_identical=not replacements)
+        aliases = _legacy_name_aliases(document, entries, replacements, encoding)
     except (RepackError, dis.DisassemblyError, UnicodeError, ValueError) as exc:
         return RepackResult(source.name, ok=False, error=str(exc))
 
@@ -971,6 +1030,8 @@ def repack_one(source: pathlib.Path, root: pathlib.Path, text_dir: pathlib.Path,
         preserved_value_collisions=report["preserved_value_collisions"],
         written=written,
         verification=report,
+        speaker_aliases=aliases,
+        name_alias_entries=stats["name_alias_entries"],
     )
 
 
@@ -991,12 +1052,22 @@ def repack(root: pathlib.Path, text_dir: pathlib.Path, out_dir: pathlib.Path, *,
 
     table = dis.CommandTable.find(root)
     results: list[RepackResult] = []
-    for index, source in enumerate(sources, 1):
-        results.append(repack_one(
+    name_table_names = {profile["speaker_table"]["file_name"]
+                        for profile in DIALECT["legacy_profiles"].values() if "speaker_table" in profile}
+    aliases_by_directory: dict[pathlib.Path, dict[str, tuple[str, ...]]] = {}
+    # A scene may use translated aliases only after its own table has passed
+    # the same rebuild checks and is included in this output batch.
+    ordered_sources = sorted(sources, key=lambda path: path.name not in name_table_names)
+    for index, source in enumerate(ordered_sources, 1):
+        result = repack_one(
             source, root, text_dir, out_dir,
             target_encoding=target_encoding, source_encoding=source_encoding,
             dry_run=dry_run, command_table=table,
-        ))
+            speaker_aliases=aliases_by_directory.get(source.parent),
+        )
+        results.append(result)
+        if result.ok and result.speaker_aliases:
+            aliases_by_directory[source.parent] = result.speaker_aliases
         if progress:
             progress(index, len(sources), source.name)
 
@@ -1009,6 +1080,7 @@ def repack(root: pathlib.Path, text_dir: pathlib.Path, out_dir: pathlib.Path, *,
         "file_count": len(sources),
         "repacked": sum(1 for r in results if r.ok and not r.skipped),
         "changed_entries": sum(r.changed_entries for r in results),
+        "name_alias_entries": sum(r.name_alias_entries for r in results),
         "unchanged_entries": sum(r.unchanged_entries for r in results),
         "grown_parts": sum(r.grown_parts for r in results),
         "byte_delta": sum(r.size_delta for r in results),
