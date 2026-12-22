@@ -257,18 +257,32 @@ class TextRelocationTests(unittest.TestCase):
         self.assertEqual(report["reference_scope"], "entire_script")
 
     def test_auto_backend_selects_verified_relocation_for_variable_length_text(self) -> None:
-        self.rows[1]["text"] = "Ｈ劇情１"
+        self.rows[1]["text"] = "简体译文"
         jsonl_dump(self.dump_dir / "text_entries.jsonl", self.rows)
         output = self.root / "out_auto"
         report = rebuild_auto_command(
             self.dump_dir, output, script_path=self.script_path, text_path=self.text_path,
-            edited_encoding="cp932",
+            edited_encoding="cp936",
         )
         script = (output / "SCRIPT.SRC").read_bytes()
         text = load_text_dat_auto(output / "TEXT.DAT", self.profile)
         self.assertEqual(report["selected_strategy"], "relocate")
-        self.assertEqual(len(report["auto_attempts"]), 3)
+        probes = {item["strategy"]: item["probe_ok"] for item in report["auto_attempts"]}
+        self.assertEqual(probes, {"inplace": False, "relocate": True, "pointer-table": True})
+        self.assertEqual(text.entries[1].raw_text, "简体译文".encode("gbk"))
+        self.assertEqual(self.value(script, self.menu_sites[2]), text.entries[2].entry_offset)
         self.assertEqual(self.value(script, self.repeat_site), text.entries[2].entry_offset)
+
+    def test_auto_rejects_embedded_nul_even_when_byte_length_matches(self) -> None:
+        self.rows[0]["text"] = "A\0BC"
+        jsonl_dump(self.dump_dir / "text_entries.jsonl", self.rows)
+        output = self.root / "out_auto"
+        with self.assertRaisesRegex(ValueError, "idx=0.*NUL"):
+            rebuild_auto_command(
+                self.dump_dir, output, script_path=self.script_path, text_path=self.text_path,
+                edited_encoding="gbk",
+            )
+        self.assertFalse((output / "TEXT.DAT").exists())
 
     def test_partial_commit_error_restores_the_previous_output_pair(self) -> None:
         import os

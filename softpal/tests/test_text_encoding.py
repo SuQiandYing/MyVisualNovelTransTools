@@ -74,11 +74,11 @@ class TextEncodingTests(unittest.TestCase):
         self.dump = self.root / "dump"
         return dump_command(self.script_path, self.text_path, self.dump, profile=self.profile)
 
-    def rebuild(self, output_name="rebuilt"):
+    def rebuild(self, output_name="rebuilt", *, edited_encoding="cp932"):
         output = self.root / output_name
         report = rebuild_with_pointer_table_command(
             self.dump, self.script_path, self.text_path, output,
-            edited_encoding="cp932", encrypt_output=True, replace_plain_with_encrypted=True,
+            edited_encoding=edited_encoding, encrypt_output=True, replace_plain_with_encrypted=True,
         )
         archive = load_text_dat_auto(output / "TEXT.DAT", self.profile)
         return output, archive, report
@@ -144,6 +144,45 @@ class TextEncodingTests(unittest.TestCase):
         before = find_text_reference_sites(ParsedScript.from_bytes(self.script_data), load_text_dat_auto(self.text_path, self.profile).entries)
         after = find_text_reference_sites(ParsedScript.from_bytes((output / "SCRIPT.SRC").read_bytes()), archive.entries)
         self.assertEqual({site.site_offset: site.text_idx for site in before}, {site.site_offset: site.text_idx for site in after})
+
+    def test_cp932_scenario_can_rebuild_chinese_in_another_encoding(self) -> None:
+        self.make_dump()
+        scenes = self.root / "scenes"
+        export_scenario_split_command(self.dump, scenes, file_encoding="utf-8")
+        scene = next(scenes.glob("Scene01*.txt"))
+        translated = read_text_auto(scene).replace("●00000001●msg●「本文」", "●00000001●msg●简体中文测试")
+        scene.write_text(translated, encoding="utf-8")
+        import_scenario_split_command(self.dump, scenes)
+
+        for encoding in ("cp936", "GBK", "936", "gb18030", "utf-8"):
+            with self.subTest(encoding=encoding):
+                _, archive, report = self.rebuild(edited_encoding=encoding)
+                expected = self.raw_texts.copy()
+                expected[1] = "简体中文测试".encode(encoding) + b"\x81"
+                self.assertEqual([entry.raw_text for entry in archive.entries], expected)
+                self.assertEqual(report["changed_rows"], 1)
+                self.assertEqual(report["edited_encoding"], encoding)
+                self.assertTrue(archive.was_encrypted)
+
+    def test_invalid_translation_or_encoding_preserves_previous_output(self) -> None:
+        self.make_dump()
+        output, _, _ = self.rebuild()
+        previous = {path: path.read_bytes() for path in output.iterdir()}
+        entries = self.dump / "text_entries.jsonl"
+        rows = load_jsonl(entries)
+        for encoding, text, error in (
+            ("cp936", "中文😀", "idx=1.*cp936.*U\\+1F600"),
+            ("gbk", "内\0嵌", "idx=1.*NUL"),
+            ("utf-16-le", "中文", "utf-16-le.*NUL"),
+            ("utf-8-sig", "中文", "utf-8-sig.*BOM"),
+            ("unknown-codec", "中文", "unknown-codec"),
+        ):
+            with self.subTest(encoding=encoding):
+                rows[1]["text"] = text
+                jsonl_dump(entries, rows)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.rebuild(edited_encoding=encoding)
+                self.assertEqual({path: path.read_bytes() for path in output.iterdir()}, previous)
 
     def test_legacy_files_keep_literal_backslash_sequences(self) -> None:
         self.raw_texts[0] = b"Scene01"

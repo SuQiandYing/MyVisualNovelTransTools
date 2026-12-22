@@ -3,9 +3,8 @@ COMMON_CODECS = [
     "shift_jis",
     "cp936",
     "gbk",
+    "gb18030",
     "utf-8",
-    "utf-8-sig",
-    "utf-16",
 ]
 
 OUTPUT_MODE_LABELS = {

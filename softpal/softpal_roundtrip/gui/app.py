@@ -324,7 +324,7 @@ class SoftpalToolGUI(GuiActionsMixin):
         option_frame.columnconfigure(2, weight=0, minsize=96)
         option_frame.columnconfigure(3, weight=1, uniform="option_fields")
 
-        self._add_combo(option_frame, 0, 0, "提取解码", self.text_codec, COMMON_CODECS)
+        self._add_combo(option_frame, 0, 0, "提取解码", self.text_codec, [*COMMON_CODECS, "utf-8-sig", "utf-16"])
         self._add_combo(option_frame, 0, 2, "回封编码", self.edited_encoding, COMMON_CODECS)
         self._add_combo(option_frame, 1, 0, "翻译文本编码", self.translation_file_encoding, ["utf-16", "utf-8-sig", "utf-8"])
         self._add_combo(option_frame, 1, 2, "回封输出", self.output_mode, OUTPUT_MODE_VALUES, readonly=True)
@@ -465,7 +465,7 @@ class SoftpalToolGUI(GuiActionsMixin):
             "输出目录：回封结果输出位置。\n\n"
             "参数说明\n\n"
             "提取解码：读取 TEXT.DAT 时使用的编码，选错会导致导出乱码。\n"
-            "回封编码：把修改后的文本写回时使用的编码，通常应与原工程一致。\n"
+            "回封编码：可用 cp932 提取日文，再用 cp936 或 gbk 回封中文。只对改过的行转码，未改行保留原始字节。\n"
             "翻译文本编码：你编辑的 txt 文件本身的编码，不是游戏内部编码。\n"
             "回封输出：可选“同时输出明文和加密”“仅输出明文”“仅输出加密”。\n"
             "起始 idx：只导出/导入某段文本时的起始索引，留空表示不限制。\n"

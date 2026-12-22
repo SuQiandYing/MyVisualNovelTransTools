@@ -7,7 +7,7 @@ import struct
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from ..binary.primitives import encode_with_codec, sha256_hex
 from ..core.models import TextDatArchive, TextEntry
@@ -19,14 +19,57 @@ from ..io.json_io import json_dump, load_jsonl
 from ..profiles import load_profile
 
 
-PAC_COMPATIBLE_ENCODINGS = {"932", "cp932", "ms932", "ms_kanji", "shift_jis", "shiftjis", "sjis"}
-
-
 @dataclass(frozen=True, slots=True)
 class RebuildStrategy:
     name: str
     probe: Callable[..., tuple[bool, str]]
     run: Callable[..., dict]
+
+
+def _encoded_text_rows(
+    text_rows: list[dict],
+    *,
+    edited_encoding: str,
+    inplace_mode: bool = False,
+    strict_original: bool = False,
+) -> Iterator[tuple[dict, bytes, bool]]:
+    # Each TEXT.DAT string ends with a single zero byte and has no BOM.
+    try:
+        terminator = "\0".encode(edited_encoding)
+    except LookupError as exc:
+        raise ValueError(f"无法识别回封编码 {edited_encoding!r}") from exc
+    if terminator != b"\0":
+        raise ValueError(
+            f"回封编码 {edited_encoding!r} 不适用于 TEXT.DAT，"
+            "请选择无 BOM、使用单字节 NUL 的编码，如 cp936 或 utf-8"
+        )
+
+    for row in text_rows:
+        original_text = row["original_text"]
+        current_text = row.get("text", original_text)
+        original_raw = bytes.fromhex(row["raw_text_hex"])
+        if current_text == original_text:
+            yield row, original_raw, False
+            continue
+
+        idx = int(row["idx"])
+        if strict_original:
+            raise ValueError(f"idx={idx} 的 text 字段已被修改，rebuild-lossless 只允许从未改动的 dump 原样回编")
+        try:
+            encoded = encode_with_codec(current_text, edited_encoding)
+        except UnicodeEncodeError as exc:
+            char = exc.object[exc.start]
+            raise ValueError(
+                f"idx={idx} 的译文无法用 {edited_encoding} 编码，"
+                f"第 {exc.start + 1} 个字符为 {char!r} (U+{ord(char):04X})"
+            ) from exc
+        if b"\0" in encoded:
+            raise ValueError(f"idx={idx} 的译文用 {edited_encoding} 编码后包含 NUL，不能写入 TEXT.DAT")
+        if inplace_mode and len(encoded) != len(original_raw):
+            raise ValueError(
+                f"idx={idx} 原文长度 {len(original_raw)}，新文长度 {len(encoded)}，原地回编要求字节长度完全一致"
+            )
+        yield row, encoded, True
 
 
 def rebuild_text_dat_from_rows(
@@ -38,25 +81,10 @@ def rebuild_text_dat_from_rows(
     edited_encoding: str = "cp932",
 ) -> bytes:
     parts = [bytes.fromhex(manifest["text_header_hex"])]
-    for row in text_rows:
-        idx = int(row["idx"])
-        original_text = row["original_text"]
-        current_text = row.get("text", original_text)
-        original_raw = bytes.fromhex(row["raw_text_hex"])
-        if strict_original and current_text != original_text:
-            raise ValueError(f"idx={idx} 的 text 字段已被修改，rebuild-lossless 只允许从未改动的 dump 原样回编")
-        if inplace_mode and current_text != original_text:
-            encoded = encode_with_codec(current_text, edited_encoding)
-            if len(encoded) != len(original_raw):
-                raise ValueError(
-                    f"idx={idx} 原文长度 {len(original_raw)}，新文长度 {len(encoded)}，原地回编要求字节长度完全一致"
-                )
-            raw_text = encoded
-        elif current_text != original_text:
-            raw_text = encode_with_codec(current_text, edited_encoding)
-        else:
-            raw_text = original_raw
-        parts.extend([struct.pack("<I", idx), raw_text, b"\x00"])
+    for row, raw_text, _ in _encoded_text_rows(
+        text_rows, edited_encoding=edited_encoding, inplace_mode=inplace_mode, strict_original=strict_original,
+    ):
+        parts.extend([struct.pack("<I", int(row["idx"])), raw_text, b"\x00"])
     parts.append(bytes.fromhex(manifest["text_trailer_hex"]))
     return b"".join(parts)
 
@@ -73,15 +101,11 @@ def rebuild_text_dat_with_relocations(
     old_to_new: dict[int, int] = {}
     changed_rows = 0
     cursor = len(header)
-    for row in text_rows:
+    for row, raw_text, changed in _encoded_text_rows(text_rows, edited_encoding=edited_encoding):
         idx = int(row["idx"])
         old_offset = int(row["entry_offset"])
         old_to_new[old_offset] = cursor
-        original_text = row["original_text"]
-        current_text = row.get("text", original_text)
-        original_raw = bytes.fromhex(row["raw_text_hex"])
-        raw_text = encode_with_codec(current_text, edited_encoding) if current_text != original_text else original_raw
-        if current_text != original_text:
+        if changed:
             changed_rows += 1
         parts.extend([struct.pack("<I", idx), raw_text, b"\x00"])
         cursor += 4 + len(raw_text) + 1
@@ -373,10 +397,6 @@ def _rebuild_verified_references(
     if recovery and out_dir.resolve() == (dump_dir / recovery["script_file"]).resolve().parent:
         raise ValueError("回封输出不能覆盖恢复源文件，请选择独立输出目录")
     text_data, old_to_new, changed_rows = rebuild_text_dat_with_relocations(manifest, rows, edited_encoding=edited_encoding)
-    for row in rows:
-        current = row.get("text", row["original_text"])
-        if current != row["original_text"] and b"\x00" in encode_with_codec(current, edited_encoding):
-            raise ValueError(f"idx={row['idx']} 的译文包含 NUL，不能写入此文本格式")
     script = ParsedScript.from_bytes(source_script)
     sites = find_text_reference_sites(script, archive.entries)
     refs = reference_map_by_entry(sites)
@@ -433,14 +453,6 @@ def _rebuild_verified_references(
     return report
 
 
-def normalize_codec_name(codec: str) -> str:
-    return codec.strip().lower().replace("-", "_")
-
-
-def is_pointer_table_compatible_codec(codec: str) -> bool:
-    return normalize_codec_name(codec) in PAC_COMPATIBLE_ENCODINGS
-
-
 def find_pointer_table_start(text_data: bytes, script_data: bytes, start_idx: int = 0) -> tuple[int, int]:
     # Compatibility API: the count is a parsed header field, and this is a
     # reference site for display. Sv20 has no monotonic text pointer table.
@@ -482,8 +494,6 @@ def rebuild_with_pointer_table_command(
     script_scan_start: int | None = None,
     audit_log: bool = False,
 ) -> dict:
-    if not is_pointer_table_compatible_codec(edited_encoding):
-        raise ValueError("pointer-table backend 仅支持 cp932/932/Shift-JIS 系编码")
     return _rebuild_verified_references(
         dump_dir, out_dir, script_path=script_path, text_path=text_path,
         edited_encoding=edited_encoding, encrypt_output=encrypt_output,
@@ -499,19 +509,12 @@ def _probe_inplace(
     edited_encoding: str,
     **_: object,
 ) -> tuple[bool, str]:
-    manifest = json.loads((dump_dir / "manifest.json").read_text(encoding="utf-8"))
     text_rows = load_jsonl(dump_dir / "text_entries.jsonl")
-    changed_rows = 0
-    for row in text_rows:
-        original_text = row["original_text"]
-        current_text = row.get("text", original_text)
-        if current_text == original_text:
-            continue
-        changed_rows += 1
-        original_raw = bytes.fromhex(row["raw_text_hex"])
-        encoded = encode_with_codec(current_text, edited_encoding)
-        if len(encoded) != len(original_raw):
-            return False, f"inplace length mismatch at idx={row['idx']}"
+    try:
+        rows = _encoded_text_rows(text_rows, edited_encoding=edited_encoding, inplace_mode=True)
+        changed_rows = sum(changed for _, _, changed in rows)
+    except ValueError as exc:
+        return False, str(exc)
     if changed_rows == 0:
         return True, "no edited rows; inplace is safe"
     return True, f"{changed_rows} changed rows with matching byte lengths"
@@ -542,19 +545,6 @@ def _probe_relocate(
     return True, f"{len(sites)} text reference sites verified across the entire script"
 
 
-def _probe_pointer_table(
-    dump_dir: Path,
-    *,
-    edited_encoding: str,
-    script_path: Path,
-    text_path: Path,
-    **_: object,
-) -> tuple[bool, str]:
-    if not is_pointer_table_compatible_codec(edited_encoding):
-        return False, "pointer-table backend only supports Shift-JIS compatible encodings"
-    return _probe_relocate(dump_dir, edited_encoding=edited_encoding, script_path=script_path, text_path=text_path)
-
-
 def get_rebuild_strategies() -> list[RebuildStrategy]:
     return [
         RebuildStrategy(
@@ -569,7 +559,7 @@ def get_rebuild_strategies() -> list[RebuildStrategy]:
         ),
         RebuildStrategy(
             name="pointer-table",
-            probe=_probe_pointer_table,
+            probe=_probe_relocate,
             run=lambda **kwargs: rebuild_with_pointer_table_command(**kwargs),
         ),
     ]
@@ -588,15 +578,19 @@ def rebuild_auto_command(
 ) -> dict:
     attempts: list[dict[str, object]] = []
     strategies = get_rebuild_strategies()
+    # The relocate and pointer-table commands share the same full-script probe.
+    probe_results = {}
     for strategy in strategies:
-        probe_ok, reason = strategy.probe(
-            dump_dir,
-            edited_encoding=edited_encoding,
-            script_path=script_path,
-            text_path=text_path,
-            encrypt_output=encrypt_output,
-            replace_plain_with_encrypted=replace_plain_with_encrypted,
-        )
+        if strategy.probe not in probe_results:
+            probe_results[strategy.probe] = strategy.probe(
+                dump_dir,
+                edited_encoding=edited_encoding,
+                script_path=script_path,
+                text_path=text_path,
+                encrypt_output=encrypt_output,
+                replace_plain_with_encrypted=replace_plain_with_encrypted,
+            )
+        probe_ok, reason = probe_results[strategy.probe]
         attempts.append({"strategy": strategy.name, "probe_ok": probe_ok, "reason": reason})
     selected = next((strategy for strategy, attempt in zip(strategies, attempts) if attempt["probe_ok"]), None)
     if selected is None:
