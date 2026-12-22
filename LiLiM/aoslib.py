@@ -618,6 +618,9 @@ def render_script(ir: ScriptIR, overrides: dict[int, str] | None = None) -> byte
     别名站点（alias_of）：主条目的译文同时回填到全部别名站点——同文件内正文
     相同的选项槽位只导出一次，回封时逐站点按各自列区间套用，保证一致（用户
     确认的需求）。别名站点自身的 source 仍逐字校验，不符即拒绝。
+
+    未改动的片段按 source_encoding 编码，改动的译文片段按 target_encoding 编码。
+    这样原文与译文编码可以不同，未翻译内容的原始字节也会保留下来。
     """
     ov = dict(overrides or {})
     # 展开别名：主条目译文 → 别名站点。逐层解析（本方言归并只有一层）。
@@ -651,18 +654,25 @@ def render_script(ir: ScriptIR, overrides: dict[int, str] | None = None) -> byte
             edits.setdefault(span.lineno, []).append(
                 (span.col_start, span.col_end, span.source, piece, s.idx))
 
-    out_lines = list(ir.lines)
+    source_enc = D.SCRIPT["source_encoding"]
+    target_enc = D.SCRIPT["target_encoding"]
+    out_lines = [line.encode(source_enc) for line in ir.lines]
     for lineno, group in edits.items():
-        line = out_lines[lineno]
-        for cs, ce, old, new, idx in sorted(group, key=lambda t: t[0], reverse=True):
+        line = ir.lines[lineno]
+        cursor = 0
+        parts: list[bytes] = []
+        for cs, ce, old, new, idx in sorted(group, key=lambda t: t[0]):
             if line[cs:ce] != old:
                 raise ParseError(
                     f"{ir.name}:{lineno} idx={idx} 站点内容与 IR 不符，拒绝改写")
-            line = line[:cs] + new + line[ce:]
-        out_lines[lineno] = line
+            parts.append(line[cursor:cs].encode(source_enc))
+            parts.append(new.encode(target_enc))
+            cursor = ce
+        parts.append(line[cursor:].encode(source_enc))
+        out_lines[lineno] = b"".join(parts)
 
-    text = term.join(out_lines) + (term if ir.trailing_terminator else "")
-    return text.encode(D.SCRIPT["target_encoding"])
+    term_bytes = term.encode(source_enc)
+    return term_bytes.join(out_lines) + (term_bytes if ir.trailing_terminator else b"")
 
 
 def iter_scripts(arc: Archive) -> Iterator[tuple[ArcEntry, bytes]]:

@@ -51,6 +51,7 @@ class App:
         self.repack_from = tk.StringVar()
         self.enc_src = tk.StringVar(value=D.SCRIPT["source_encoding"])
         self.enc_dst = tk.StringVar(value=D.SCRIPT["target_encoding"])
+        self.encoding_pinned = False
         self.want_texts = tk.BooleanVar(value=True)
         self.want_asm = tk.BooleanVar(value=False)
         self.want_ir = tk.BooleanVar(value=False)
@@ -58,6 +59,8 @@ class App:
         # 「从」是否被使用者单独改过：改过之后不再跟随文本输出（§11.4 第三条）
         self.from_pinned = False
         self.text_out.trace_add("write", self._text_out_changed)
+        self.enc_src.trace_add("write", self._encoding_changed)
+        self.enc_dst.trace_add("write", self._encoding_changed)
         self.want_texts.trace_add("write", lambda *_: self._sync_buttons())
         self.want_asm.trace_add("write", lambda *_: self._sync_buttons())
 
@@ -69,6 +72,10 @@ class App:
         self._build()
         self._pump()
         self._sync_buttons()
+
+    # ------------------------------------------------------------------
+    def _encoding_changed(self, *_: object) -> None:
+        self.encoding_pinned = True
 
     # ------------------------------------------------------------------
     def _build(self) -> None:
@@ -351,15 +358,24 @@ class App:
         src = Path(self.src.get().strip())
         frm = Path(self.repack_from.get().strip())
         dst = Path(self.rebuilt_out.get().strip())
+        enc = (self.enc_src.get().strip(), self.enc_dst.get().strip())
 
         def job() -> None:
             self.log_q.put(("status", "正在检查译文…"))
-            pv = ASM.probe(src, frm)
-            self.root.after(0, lambda: self._preview(pv, src, frm, dst))
+            if self.encoding_pinned:
+                pv = ASM.probe(src, frm, source_encoding=enc[0],
+                              target_encoding=enc[1])
+                selected_enc: tuple[str, str] | None = enc
+            else:
+                pv = ASM.probe(src, frm)
+                selected_enc = None
+            self.root.after(
+                0, lambda: self._preview(pv, src, frm, dst, selected_enc))
 
         self._run_bg(job)
 
-    def _preview(self, pv: dict, src: Path, frm: Path, dst: Path) -> None:
+    def _preview(self, pv: dict, src: Path, frm: Path, dst: Path,
+                 enc: tuple[str, str] | None) -> None:
         win = tk.Toplevel(self.root)
         win.title("确认")
         win.transient(self.root)
@@ -409,7 +425,10 @@ class App:
 
             def job() -> None:
                 self.log_q.put(("status", "正在装回…"))
-                rep = ASM.repack(src, frm, verdict=pv, rebuilt_dir=dst)
+                rep = ASM.repack(
+                    src, frm, verdict=pv, rebuilt_dir=dst,
+                    source_encoding=enc[0] if enc else None,
+                    target_encoding=enc[1] if enc else None)
                 v = rep["verdict"]
                 self.log(f"  方式 {STRATEGY_LABEL.get(rep['selected_strategy'])}"
                          f"，改动 {rep['changed_text_entries']} 条，"

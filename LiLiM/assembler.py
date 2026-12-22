@@ -42,10 +42,50 @@ class ConflictError(Exception):
     """两个编辑面改同一对象且取值不同（§2.6）。"""
 
 
+def _exported_encodings(texts_dir: Path) -> tuple[str | None, str | None]:
+    """读取文本产物头部的编码声明，并检查所有文件声明一致。"""
+    source: str | None = None
+    target: str | None = None
+    if not texts_dir.is_dir():
+        return source, target
+
+    for path in sorted(texts_dir.glob("*.txt")):
+        try:
+            with path.open("r", encoding=D.SCRIPT["text_encoding"],
+                           newline="") as fh:
+                fh.readline()
+                encoding_line = fh.readline().rstrip("\r\n")
+        except UnicodeError as exc:
+            raise ImportError_(f"{path.name} 文件不是有效的 {D.SCRIPT['text_encoding']} 文本") from exc
+
+        if not encoding_line.startswith("# encoding "):
+            continue
+        declared = dict(re.findall(r"(\w+)=(\S+)", encoding_line))
+        if not declared.get("source") or not declared.get("target"):
+            raise ImportError_(f"{path.name} 编码声明缺少 source 或 target")
+        pair = (declared["source"], declared["target"])
+        if source is None:
+            source, target = pair
+        elif pair != (source, target):
+            raise ImportError_(
+                f"文本文件编码声明不一致：已有 {source}/{target}，"
+                f"{path.name} 为 {pair[0]}/{pair[1]}")
+    return source, target
+
+
+def _configure_repack_encodings(texts_dir: Path, source_encoding: str | None,
+                                target_encoding: str | None) -> None:
+    """在解析回封输入前确定编码。文本产物头是无参数回封的来源。"""
+    declared_source, declared_target = _exported_encodings(texts_dir)
+    DIS.apply_encodings(source_encoding or declared_source,
+                        target_encoding or declared_target)
+
+
 # --------------------------------------------------------------------------
 # 文本编辑面：解析双行文件并逐条校验（§4.9 的 13 条）
 # --------------------------------------------------------------------------
-def load_dsat(path: Path, ir: A.ScriptIR) -> dict[int, str]:
+def load_dsat(path: Path, ir: A.ScriptIR,
+              target_encoding_explicit: bool = False) -> dict[int, str]:
     text = path.read_text(encoding=D.SCRIPT["text_encoding"])
     lines = text.splitlines()
     if len(lines) < 4:
@@ -60,7 +100,10 @@ def load_dsat(path: Path, ir: A.ScriptIR) -> dict[int, str]:
             f"{path.name} src_sha256 与当前 IR 不符（用旧 dump 导入？）\n"
             f"    文件: {hdr.get('src_sha256')}\n    IR  : {ir.src_sha256}")
     enc = dict(re.findall(r"(\w+)=(\S+)", lines[1]))
-    if enc.get("target") != D.SCRIPT["target_encoding"]:
+    # 显式回封参数允许使用者把旧文本产物切换到新的译文编码。没有显式参数时，
+    # _configure_repack_encodings 已从文件头设置当前编码，仍保留头部一致性校验。
+    if (enc.get("target") != D.SCRIPT["target_encoding"]
+            and not target_encoding_explicit):
         raise ImportError_(f"{path.name} target 编码 {enc.get('target')} 与方言不符")
     scope = dict(re.findall(r"(\w+)=(\S+)", lines[2]))
     part = scope.get("part", "1/1")
@@ -239,7 +282,8 @@ def rebuild_archive(arc: A.Archive, new_content: dict[int, bytes]) -> tuple[byte
 
 def probe(src: Path, outdir: Path, texts_dir: Path | None = None,
           asm_dir: Path | None = None, verify_only: bool = False,
-          ir_bundle=None) -> dict[str, Any]:
+          ir_bundle=None, source_encoding: str | None = None,
+          target_encoding: str | None = None) -> dict[str, Any]:
     """只读收集改动与裁决，不写任何文件（§6.1：probe 必须无副作用）。
 
     GUI 的回封预览与 run 共用本函数，因此预览显示的策略与条数即实际执行的那一份。
@@ -247,6 +291,8 @@ def probe(src: Path, outdir: Path, texts_dir: Path | None = None,
     重算只是把 3.2 秒的解析做第二遍（§12.8）。
     """
     paths = DIS.layout(outdir)
+    text_root = texts_dir or paths["texts"]
+    _configure_repack_encodings(text_root, source_encoding, target_encoding)
     arc, scripts, _ = ir_bundle or DIS.build_ir(src)
 
     all_edits: dict[str, dict[int, str]] = {}
@@ -257,9 +303,10 @@ def probe(src: Path, outdir: Path, texts_dir: Path | None = None,
         for ir in scripts:
             tedits: dict[int, str] = {}
             aedits: dict[int, str] = {}
-            tp = (texts_dir or paths["texts"]) / f"{ir.name}.txt"
+            tp = text_root / f"{ir.name}.txt"
             if tp.exists():
-                tedits = load_dsat(tp, ir)
+                tedits = load_dsat(
+                    tp, ir, target_encoding_explicit=target_encoding is not None)
             ap = (asm_dir or paths["asm"]) / f"{ir.name}.asm.txt"
             if ap.exists():
                 aedits = load_asm_edits(ap, ir)
@@ -298,13 +345,15 @@ def probe(src: Path, outdir: Path, texts_dir: Path | None = None,
                 widened_entries += 1
                 widened_chars += len(chs)
 
-    # 变长统计：按 target_encoding 计算，占位符按展开后字节计（§6.0.2）
+    # 变长统计：原文槽位按 source_encoding，改动槽位按 target_encoding。
+    # 回封允许原文编码和译文编码不同，长度必须按实际写入字节计算。
     grew = 0
     delta_bytes = 0
+    source_enc = D.SCRIPT["source_encoding"]
     for name, edits in all_edits.items():
         slots = {s.idx: s for s in by_name[name].slots}
         for idx, new in edits.items():
-            d = len(new.encode(enc)) - len(slots[idx].source.encode(enc))
+            d = len(new.encode(enc)) - len(slots[idx].source.encode(source_enc))
             delta_bytes += d
             if d > 0:
                 grew += 1
@@ -327,7 +376,9 @@ def probe(src: Path, outdir: Path, texts_dir: Path | None = None,
 def repack(src: Path, outdir: Path, texts_dir: Path | None = None,
            asm_dir: Path | None = None, verify_only: bool = False,
            verdict: dict[str, Any] | None = None, ir_bundle=None,
-           rebuilt_dir: Path | None = None) -> dict[str, Any]:
+           rebuilt_dir: Path | None = None,
+           source_encoding: str | None = None,
+           target_encoding: str | None = None) -> dict[str, Any]:
     """执行回封。
 
     verdict    可传入已算好的 probe 结果，避免 GUI 预览后重算。
@@ -336,12 +387,16 @@ def repack(src: Path, outdir: Path, texts_dir: Path | None = None,
     paths = DIS.layout(outdir)
     if rebuilt_dir is not None:
         paths["rebuilt"] = Path(rebuilt_dir)
+    text_root = texts_dir or paths["texts"]
+    _configure_repack_encodings(text_root, source_encoding, target_encoding)
     bundle = ir_bundle or DIS.build_ir(src)
     arc, scripts, _ = bundle
     by_name = {ir.name: ir for ir in scripts}
     by_index = {e.name: e.index for e in arc.entries}
 
-    pv = verdict or probe(src, outdir, texts_dir, asm_dir, verify_only, bundle)
+    pv = verdict or probe(
+        src, outdir, texts_dir, asm_dir, verify_only, bundle,
+        source_encoding=source_encoding, target_encoding=target_encoding)
     all_edits = pv["edits"]
     if pv["conflicts"]:
         raise ConflictError(
@@ -502,6 +557,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="从 texts/ 与 asm/ 的改动回封 AOS 归档")
     ap.add_argument("outdir", type=Path, help="disassembler 的输出目录")
     ap.add_argument("--archive", type=Path, default=None, help="源归档（缺省自动定位）")
+    ap.add_argument("--source-encoding", default=None,
+                    help="原文编码（缺省读取文本产物头）")
+    ap.add_argument("--target-encoding", default=None,
+                    help="译文编码（缺省读取文本产物头）")
     ap.add_argument("--dry-run", action="store_true",
                     help="只预览将要发生的改动，不写任何文件")
     a = ap.parse_args(argv)
@@ -518,7 +577,8 @@ def main(argv: list[str] | None = None) -> int:
     src = src.resolve()
 
     try:
-        pv = probe(src, outdir)
+        pv = probe(src, outdir, source_encoding=a.source_encoding,
+                   target_encoding=a.target_encoding)
         print(f"将回封 {src.name}")
         print(f"  改动    {pv['changed_entries']} 条译文"
               f"（其中 {pv['grew_entries']} 条变长，共 {pv['estimated_text_delta']:+d} 字节）"
@@ -534,7 +594,9 @@ def main(argv: list[str] | None = None) -> int:
         if a.dry_run:
             print("  （--dry-run，未写出任何文件）")
             return 0 if pv["applicable"] else 1
-        rep = repack(src, outdir, verdict=pv)
+        rep = repack(src, outdir, verdict=pv,
+                     source_encoding=a.source_encoding,
+                     target_encoding=a.target_encoding)
     except (ImportError_, ConflictError) as exc:
         print(f"拒绝回封：\n{exc}")
         return 1
