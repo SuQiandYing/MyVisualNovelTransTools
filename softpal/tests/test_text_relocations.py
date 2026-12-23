@@ -202,6 +202,45 @@ class TextRelocationTests(unittest.TestCase):
         self.assertEqual(self.value(script, assignment_site), text.entries[2].entry_offset)
         self.assertEqual(self.value(script, assignment_site + 12), 0x40000003)
 
+    def test_choice_and_system_ui_text_arguments_relocate_after_register_moves(self) -> None:
+        ui_sites = []
+        numeric_sites = []
+        for call_id in (0x0012006D, 0x00030016):
+            pointer_site = (len(self.words) + 2) * 4
+            numeric_site = (len(self.words) + 7) * 4
+            self.words += [
+                MOVE, 0x40000003, self.entry_offsets[2], PUSH, 0x40000003,
+                MOVE, 0x40000004, 0x80000002, PUSH, 0x40000004,
+                CALL, call_id, 0,
+            ]
+            ui_sites.append(pointer_site)
+            numeric_sites.append(numeric_site)
+
+        self.words += [CALL, 0x00060001, 0]
+        choice_site = (len(self.words) + 2) * 4
+        choice_numeric_site = (len(self.words) + 7) * 4
+        self.words += [
+            MOVE, 0x40000003, self.entry_offsets[2], PUSH, 0x40000003,
+            MOVE, 0x40000004, 0x80000002, PUSH, 0x40000004,
+            0x1000B, 0x000000D5,
+            CALL, 0x00060003, 0,
+        ]
+        self.redump_script()
+        self.rows[1]["text"] = "Ｈ劇情第一章"
+
+        for backend in ("gui", "cli"):
+            with self.subTest(backend=backend):
+                script, text, _ = self.rebuild(backend=backend)
+                expected = text.entries[2].entry_offset
+                for site in (*ui_sites, choice_site):
+                    self.assertEqual(self.value(script, site), expected)
+                    self.assertEqual(
+                        self.displayed(text.normalized_data, self.value(script, site)),
+                        self.original_texts[2],
+                    )
+                for site in (*numeric_sites, choice_numeric_site):
+                    self.assertEqual(self.value(script, site), 0x80000002)
+
     def test_printf_text_arguments_relocate_while_numeric_arguments_stay_unchanged(self) -> None:
         offset = self.entry_offsets[3]
         self.text_data = self.text_data[:offset + 4] + b"%d %t\0"

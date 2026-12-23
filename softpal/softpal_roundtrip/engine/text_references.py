@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from ..core.message_layouts import MESSAGE_ARGUMENT_ROLES
 from ..core.models import TextEntry
@@ -17,7 +17,8 @@ _WIDTHS.update({
     0x10015: 1, 0x10016: 1, 0x10017: 3, 0x10018: 1, 0x10019: 1,
     0x1001D: 2, 0x1001E: 2, 0x1001F: 2, 0x10020: 2, 0x10021: 2,
 })
-_PURE_REGISTER_OPS = {0x10000 + op for op in _BINARY_OPS} | {0x10014, 0x1001D}
+# MOVE is stack-neutral and may appear between PUSHes while arguments are built.
+_PURE_REGISTER_OPS = {0x10000 + op for op in _BINARY_OPS} | {0x10001, 0x10014, 0x1001D}
 
 # Depth is counted from the top of the argument stack (the final PUSH is 1).
 # These slots consume TEXT.DAT offsets, rather than file IDs, string-variable
@@ -30,6 +31,7 @@ _NATIVE_TEXT_DEPTHS = {
 _NATIVE_TEXT_DEPTHS.update({
     0x00060002: (1,),
     0x000A0015: (1,),
+    0x00030016: (2,),
     0x000F0001: (1,),
     0x000F0002: (1,),
     0x000F0004: (1,),
@@ -40,6 +42,7 @@ _NATIVE_TEXT_DEPTHS.update({
     0x0012003B: (2,),
     0x0012005A: (1,),
     0x0012005C: (1,),
+    0x0012006D: (2,),
 })
 
 
@@ -211,11 +214,89 @@ def _script_wrapper_depths(
     return {}
 
 
+def _choice_builder_reference_sites(
+    script: ParsedScript,
+    instructions: Sequence[Instruction],
+    text_map: Mapping[int, TextEntry],
+) -> tuple[TextReferenceSite, ...]:
+    call_opcode = script.instruction_set.call_opcode
+    push_immediate_opcode = script.instruction_set.push_immediate_opcode
+    param_set_opcode = script.instruction_set.param_set_opcode
+    choice_start: int | None = None
+    by_site: dict[int, TextReferenceSite] = {}
+
+    for end_index, instruction in enumerate(instructions):
+        if instruction.opcode != call_opcode:
+            continue
+        call_id = instruction.operands[0]
+        if call_id == 0x60001:
+            choice_start = end_index
+            continue
+        if choice_start is None or call_id != 0x60003:
+            continue
+
+        body = instructions[choice_start + 1:end_index]
+        choice_offsets: set[int] = set()
+        for item in body:
+            if item.opcode == push_immediate_opcode and item.operands[0] in text_map:
+                choice_offsets.add(item.operands[0])
+            elif (
+                item.opcode == param_set_opcode
+                and (item.operands[0] & 0xF0000000) in {0x30000000, 0x40000000}
+                and item.operands[1] in text_map
+            ):
+                choice_offsets.add(item.operands[1])
+
+        for call_index in range(choice_start + 1, end_index):
+            call = instructions[call_index]
+            if call.opcode not in {call_opcode, 0x1000B}:
+                continue
+            for depth, push_index in enumerate(_argument_pushes(instructions, call_index), 1):
+                origin = _push_origin(instructions, push_index)
+                if (
+                    origin is None
+                    or origin.kind != "literal"
+                    or origin.value not in choice_offsets
+                    or not instructions[choice_start].offset <= origin.site_offset < instruction.offset
+                ):
+                    continue
+                entry = text_map[origin.value]
+                reference = TextReferenceSite(
+                    origin.site_offset,
+                    origin.value,
+                    entry.idx,
+                    call.offset,
+                    call.operands[0],
+                    depth,
+                    "verified_choice_builder_argument",
+                )
+                existing = by_site.get(reference.site_offset)
+                if existing is not None and existing.entry_offset != reference.entry_offset:
+                    raise ValueError(f"文本引用在 0x{reference.site_offset:08X} 处产生冲突")
+                by_site[reference.site_offset] = reference
+        choice_start = None
+
+    return tuple(by_site[offset] for offset in sorted(by_site))
+
+
+def find_choice_text_reference_sites(
+    script: ParsedScript,
+    entries: Iterable[TextEntry],
+) -> tuple[TextReferenceSite, ...]:
+    text_map = {entry.entry_offset: entry for entry in entries}
+    instructions = decode_instructions(script)
+    return _choice_builder_reference_sites(script, instructions, text_map)
+
+
 def find_text_reference_sites(script: ParsedScript, entries: Iterable[TextEntry]) -> tuple[TextReferenceSite, ...]:
     text_map = {entry.entry_offset: entry for entry in entries}
     instructions = decode_instructions(script)
     wrappers = _script_wrapper_depths(script, instructions, text_map)
-    by_site: dict[int, TextReferenceSite] = {}
+    choice_sites = _choice_builder_reference_sites(script, instructions, text_map)
+    by_site = {reference.site_offset: reference for reference in choice_sites}
+    choice_origins_by_call: dict[int, set[int]] = {}
+    for reference in choice_sites:
+        choice_origins_by_call.setdefault(reference.call_offset, set()).add(reference.site_offset)
     for i, instruction in enumerate(instructions):
         if instruction.opcode not in {0x10017, 0x1000B}:
             continue
@@ -230,14 +311,14 @@ def find_text_reference_sites(script: ParsedScript, entries: Iterable[TextEntry]
             entry = None if template is None or template.kind != "literal" else text_map.get(template.value)
             if entry is not None:
                 depths += _printf_text_depths(entry.raw_text)
-        text_origins = []
+        text_origins = set(choice_origins_by_call.get(instruction.offset, ()))
         for depth in depths:
             if len(pushes) < depth:
                 continue
             origin = _push_origin(instructions, pushes[depth - 1])
             if origin is None or origin.kind != "literal" or origin.value not in text_map:
                 continue
-            text_origins.append(origin.site_offset)
+            text_origins.add(origin.site_offset)
             entry = text_map[origin.value]
             reference = TextReferenceSite(
                 origin.site_offset, origin.value, entry.idx, instruction.offset,

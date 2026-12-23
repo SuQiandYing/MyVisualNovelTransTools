@@ -6,6 +6,7 @@ from typing import Any, Mapping, Sequence
 from ..core.message_layouts import MESSAGE_ARGUMENT_ROLES, validate_message_fields
 from ..core.models import MessageEvent, NameTextContext, ScenarioBoundary, TextClassificationContext, TextEntry
 from ..core.profiles import AbstractGameProfile
+from ..engine.text_references import find_choice_text_reference_sites
 
 if False:
     from ..engine.script_parser import ParsedScript
@@ -136,39 +137,10 @@ class ClassicSoftPalProfile(AbstractGameProfile):
         script: "ParsedScript",
         text_map: Mapping[int, TextEntry],
     ) -> set[int]:
-        words = script.words
-        choice_offsets: set[int] = set()
-        call_positions: list[int] = []
-        call_opcode = script.instruction_set.call_opcode
-        push_immediate = script.instruction_set.push_immediate_opcode
-        param_set = script.instruction_set.param_set_opcode
-
-        for i in range(len(words) - 1):
-            if words[i] == call_opcode and words[i + 1] == 0x00060001:
-                call_positions.append(i)
-        for start_i in call_positions:
-            end_i: int | None = None
-            for j in range(start_i + 2, min(len(words) - 1, start_i + 500)):
-                if words[j] != call_opcode:
-                    continue
-                if words[j + 1] == 0x00060003:
-                    end_i = j
-                    break
-                if words[j + 1] == 0x00060001:
-                    break
-            if end_i is None:
-                continue
-            for k in range(start_i + 2, end_i):
-                if words[k] == push_immediate and k + 1 < len(words):
-                    value = words[k + 1]
-                    if value in text_map:
-                        choice_offsets.add(value)
-                elif words[k] == param_set and k + 2 < len(words):
-                    if (words[k + 1] & 0xF0000000) in {0x30000000, 0x40000000}:
-                        value = words[k + 2]
-                        if value in text_map:
-                            choice_offsets.add(value)
-        return choice_offsets
+        return {
+            site.entry_offset
+            for site in find_choice_text_reference_sites(script, text_map.values())
+        }
 
     def detect_label_text_offsets(
         self,
